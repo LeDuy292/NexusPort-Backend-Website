@@ -7,7 +7,7 @@ const { sequelize } = require('../../config/database');
 const { QueryTypes } = require('sequelize');
 const { authenticate } = require('../../middlewares/authenticate');
 const { authorize } = require('../../middlewares/authorize');
-const { authorizeEntry, claimInboundHardwareOpen, entryGate, normalizePlate, recordEntryPassage } = require('./gate-entry-admission');
+const { authorizeEntry, claimInboundHardwareOpen, entryGate, findVehicleAlreadyInGate, normalizePlate, recordEntryPassage } = require('./gate-entry-admission');
 
 const router = Router();
 const gateOfficer = authorize('Gate Officer', 'Gate', 'Administrator', 'Admin');
@@ -17,7 +17,13 @@ router.post('/entry-admission', authenticate, gateOfficer, async (req, res, next
     const data = await authorizeEntry(req.user.id, req.body ?? {});
     res.json({ success: true, data });
   } catch (error) {
-    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        ...(error.code ? { code: error.code } : {}),
+        message: error.message,
+      });
+    }
     next(error);
   }
 });
@@ -28,7 +34,13 @@ router.post('/auto-passage', authenticate, gateOfficer, async (req, res, next) =
     const data = await recordEntryPassage({ source: 'auto' });
     res.json({ success: true, data });
   } catch (error) {
-    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        ...(error.code ? { code: error.code } : {}),
+        message: error.message,
+      });
+    }
     next(error);
   }
 });
@@ -59,6 +71,15 @@ router.get('/verify-plate', async (req, res) => {
     const normalized = normalizePlate(rawPlate);
     const gateCode = String(req.query.gateCode || 'GATE-01').toUpperCase();
     if (entryGate(gateCode)) {
+      const alreadyIn = await findVehicleAlreadyInGate(normalized);
+      if (alreadyIn) {
+        return res.json({
+          valid: false,
+          reason: 'vehicle_already_in_gate',
+          code: 'VEHICLE_ALREADY_IN_GATE',
+          message: `Xe ${alreadyIn.vehicle_plate || rawPlate} đã vào cổng rồi (Booking ${alreadyIn.booking_code}) và hiện đang ở trong cảng.`,
+        });
+      }
       const orders = await sequelize.query(`SELECT e.id FROM gate_entry_orders e JOIN bookings b ON e.booking_id=b.id
         WHERE e.vehicle_plate=:normalized AND e.status='active' AND now()>=e.valid_from AND now()<e.valid_until
           AND e.driver_id=b.driver_id AND e.truck_id=b.truck_id AND b.status::text IN ('approved','ready')

@@ -11,6 +11,43 @@ const read = (sql, replacements, transaction) => sequelize.query(sql, {
 const normalizePlate = plate => String(plate || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const entryGate = code => ['GATE-01', 'GATE_IN', 'GATE_IN_A'].includes(String(code || '').toUpperCase());
 
+function formatVnTime(value) {
+  if (!value) return '';
+  try {
+    return new Date(value).toLocaleString('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      hour: '2-digit',
+      minute: '2-digit',
+      day: '2-digit',
+      month: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Kiểm tra xem xe (theo biển số đã chuẩn hóa) hiện đã qua cổng vào (Gate In) và chưa rời cảng (chưa có Gate Out) hay chưa.
+ */
+async function findVehicleAlreadyInGate(plate, bookingCode = '', transaction = undefined) {
+  const [row] = await read(`SELECT b.id AS booking_id, b.booking_code,
+      COALESCE(t.plate_number, b.vehicle_plate) AS vehicle_plate,
+      g.checked_at AS entered_at
+    FROM bookings b
+    LEFT JOIN trucks t ON t.id = b.truck_id
+    JOIN gate_transactions g ON g.booking_id = b.id AND g.gate_type = 'gate_in' AND g.status = 'completed'
+    WHERE upper(regexp_replace(COALESCE(t.plate_number, b.vehicle_plate, ''), '[^a-zA-Z0-9]', '', 'g')) = :plate
+      AND (:code = '' OR upper(b.booking_code) = :code)
+      AND NOT EXISTS (
+        SELECT 1 FROM gate_transactions x
+        WHERE x.booking_id = b.id AND x.gate_type = 'gate_out' AND x.status = 'completed'
+          AND x.checked_at >= g.checked_at
+      )
+    ORDER BY g.checked_at DESC
+    LIMIT 1`, { plate, code: bookingCode }, transaction);
+  return row || null;
+}
+
 async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = {}) {
   const plate = normalizePlate(vehiclePlate);
   if (!plate || plate.length > 20 || !entryGate(gateCode)) {
@@ -22,6 +59,24 @@ async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = 
     await admission.lock(transaction);
     const [gate] = await read("SELECT id FROM gates WHERE code='GATE-01' AND is_active", {}, transaction);
     if (!gate) throw fail('Cổng vào GATE-01 đang ngừng hoạt động.');
+
+    // Kiểm tra trước: nếu xe đã qua cổng vào và chưa rời cảng thì báo rõ ràng ngay, không cho quét vào lại.
+    const alreadyIn = await findVehicleAlreadyInGate(plate, code, transaction)
+      || (code ? await findVehicleAlreadyInGate(plate, '', transaction) : null);
+    if (alreadyIn) {
+      const displayPlate = alreadyIn.vehicle_plate || vehiclePlate || plate;
+      const enteredTime = formatVnTime(alreadyIn.entered_at);
+      const detail = enteredTime
+        ? `Booking ${alreadyIn.booking_code}, vào lúc ${enteredTime}`
+        : `Booking ${alreadyIn.booking_code}`;
+      const err = fail(
+        `Xe ${displayPlate} đã vào cổng rồi (${detail}) và hiện đang ở trong cảng. Không thể quét vào cổng lại.`,
+        409
+      );
+      err.code = 'VEHICLE_ALREADY_IN_GATE';
+      throw err;
+    }
+
     const candidates = await read(`SELECT b.id,b.booking_code,b.driver_id,b.truck_id,
         (now()>=b.appointment_start AND now()<b.appointment_end) AS on_time,
         (ds.hold_until>now()) AS held,
@@ -176,4 +231,4 @@ async function claimInboundHardwareOpen(commandId) {
   return Boolean(command);
 }
 
-module.exports = { authorizeEntry, claimInboundHardwareOpen, entryGate, normalizePlate, recordEntryPassage, settleOpenedGates };
+module.exports = { authorizeEntry, claimInboundHardwareOpen, entryGate, findVehicleAlreadyInGate, normalizePlate, recordEntryPassage, settleOpenedGates };
