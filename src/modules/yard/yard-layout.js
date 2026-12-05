@@ -100,8 +100,8 @@ async function getLayoutSnapshot() {
       ys.id, ys.bay, ys.row_no AS row, ys.tier,
       COALESCE(
         CASE WHEN gor.is_gated_out IS NOT NULL THEN 'empty' END,
-        CASE WHEN pyr.status IS NOT NULL THEN pyr.status END,
         CASE WHEN cp.container_id IS NOT NULL THEN 'occupied' END,
+        CASE WHEN pyr.status IS NOT NULL THEN pyr.status END,
         CASE WHEN ysr.reservation_id IS NOT NULL THEN (CASE WHEN ys.status::text = 'occupied' THEN 'occupied' ELSE 'reserved' END) END,
         ys.status::text
       ) AS status,
@@ -179,7 +179,66 @@ async function getLayoutSnapshot() {
     WHERE yb.is_active=true
     ORDER BY yb.code,ys.bay,ys.row_no,ys.tier`, { transaction });
   });
-  return buildLayoutSnapshot(rows);
+  const snapshot = buildLayoutSnapshot(rows);
+
+  // Bảo đảm 100% vị trí đặt chỗ trong persistent_yard_reservations (kể cả bay lẻ 20ft chưa tách dòng trong yard_slots)
+  // đều xuất hiện trực tiếp trong snapshot trả về từ PostgreSQL.
+  try {
+    const [pyrRows] = await sequelize.query(`
+      SELECT id, container_no, booking_code, block_code, bay, row_no, tier, size, status, data
+      FROM persistent_yard_reservations
+      ORDER BY updated_at DESC
+    `);
+    const existingKeys = new Set(
+      snapshot.slots.map((s) => `${String(s.block || '').toUpperCase()}:${Number(s.bay)}:${Number(s.row)}:${Number(s.tier)}`)
+    );
+    const blockByCode = new Map(snapshot.blocks.map((b) => [String(b.code || '').toUpperCase(), b]));
+    for (const p of pyrRows || []) {
+      const bCode = String(p.block_code || '').replace(/^Block\s*/i, '').trim().toUpperCase();
+      const bay = Number(p.bay);
+      const row = Number(p.row_no);
+      const tier = Number(p.tier) || 1;
+      if (!bCode || !bay || !row) continue;
+      const key = `${bCode}:${bay}:${row}:${tier}`;
+      if (existingKeys.has(key)) continue;
+      const blockInfo = blockByCode.get(bCode);
+      const sizeFt = bay % 2 !== 0 ? 20 : (Number(p.size) === 20 ? 20 : 40);
+      const moduleSpan = sizeFt === 20 ? 1 : 2;
+      const moduleStart = sizeFt === 20 ? Math.floor((bay - 1) / 2) + 1 : Math.floor(bay / 2);
+      const st = String(p.status || 'reserved').toLowerCase();
+      snapshot.slots.push({
+        id: `pyr-${p.id}`,
+        blockId: blockInfo?.id || null,
+        block: bCode,
+        bay,
+        row,
+        tier,
+        status: st === 'in_yard' ? 'occupied' : st,
+        containerId: st === 'in_yard' || st === 'occupied' ? `res-${p.id}` : null,
+        containerNumber: p.container_no || null,
+        moduleStart,
+        moduleSpan,
+        containerLengthFt: sizeFt,
+        hasReeferPlug: bCode.startsWith('D'),
+        reservedContainerNumber: p.container_no || null,
+        bookingCode: p.booking_code || null,
+        vehiclePlate: p.data?.vehiclePlate || p.data?.licensePlate || null,
+        driverName: p.data?.driverName || null,
+        company: p.data?.company || null,
+        sealNumber: p.data?.sealNumber || null,
+        operationType: null,
+        equipmentCode: null,
+        operatorName: null,
+        notes: p.data?.allocationReason || null,
+        mapped: true,
+      });
+      existingKeys.add(key);
+    }
+  } catch (err) {
+    console.warn('[YardLayout] persistent_yard_reservations merge warning:', err.message);
+  }
+
+  return snapshot;
 }
 
 // Snapshot khá nặng (nhiều LATERAL JOIN trên DB từ xa) nên các màn hình chỉ đọc dùng bản cache ngắn hạn,

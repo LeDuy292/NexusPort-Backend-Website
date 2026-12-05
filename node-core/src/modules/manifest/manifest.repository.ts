@@ -96,33 +96,39 @@ export class ManifestRepository {
   }
   async send(owner: string, id: string) {
     const result = await query(`UPDATE shipping_manifests SET
-      payload=jsonb_set(jsonb_set(payload,'{status}','"SENT_TO_PORT"'),'{sentToPortAt}',COALESCE(NULLIF(payload->'sentToPortAt','null'::jsonb),to_jsonb(now()))),revision=revision+1
-      WHERE owner_id=$1 AND id=$2 AND payload->>'status' IN ('VALIDATED','SENT_TO_PORT') RETURNING payload`, [owner, id]);
+      payload=(payload - 'portApprovalStatus' - 'portApprovedAt' - 'portApprovedBy') || jsonb_build_object('status','SENT_TO_PORT','sentToPortAt',now()),
+      revision=revision+1
+      WHERE owner_id=$1 AND id=$2 AND payload->>'status' IN ('VALIDATED','SENT_TO_PORT','PORT_APPROVED','DISCHARGING','RECONCILED') RETURNING payload`, [owner, id]);
     if (!result.rows[0]) throw new ConflictError('Chỉ gửi được bản khai đã hoàn tất.');
-    return { sentToPortAt: result.rows[0].payload.sentToPortAt, summary: { totalContainers: result.rows[0].payload.totalContainers, matchedCount: 0, pendingPortCount: result.rows[0].payload.totalContainers, portReceivedCount: 0, mismatchedCount: 0, matchPercentage: 0 }, reconciliationDetails: [] };
+    return { status: result.rows[0].payload.status, sentToPortAt: result.rows[0].payload.sentToPortAt, summary: { totalContainers: result.rows[0].payload.totalContainers, matchedCount: 0, pendingPortCount: result.rows[0].payload.totalContainers, portReceivedCount: 0, mismatchedCount: 0, matchPercentage: 0 }, reconciliationDetails: [] };
   }
   async recall(owner: string, id: string) {
-    const result = await query(`UPDATE shipping_manifests SET payload=jsonb_set(jsonb_set(payload,'{status}','"VALIDATED"'),'{sentToPortAt}','null'),revision=revision+1
-      WHERE owner_id=$1 AND id=$2 AND payload->>'status'='SENT_TO_PORT' RETURNING id`, [owner, id]);
+    const result = await query(`UPDATE shipping_manifests SET
+      payload=(payload - 'portApprovalStatus' - 'portApprovedAt' - 'portApprovedBy') || jsonb_build_object('status','VALIDATED','sentToPortAt',null),
+      revision=revision+1
+      WHERE owner_id=$1 AND id=$2 AND payload->>'status' IN ('SENT_TO_PORT','PORT_APPROVED','RECONCILED') RETURNING id`, [owner, id]);
     if (!result.rows[0]) throw new ConflictError('Bản khai chưa được gửi hoặc không còn khả dụng.');
   }
   async listSyncedForPort(): Promise<any[]> {
-    const result = await query(`SELECT payload || jsonb_build_object(
-      'id', id,
-      'createdAt', created_at,
-      'revision', revision,
-      'manifestId', id,
-      'manifestNumber', payload->>'manifestNumber',
-      'voyageNumber', payload->>'voyageNumber',
-      'vesselName', payload->>'vesselName',
-      'direction', payload->>'direction',
-      'status', payload->>'status',
+    const result = await query(`SELECT sm.payload || jsonb_build_object(
+      'id', sm.id,
+      'createdAt', sm.created_at,
+      'revision', sm.revision,
+      'manifestId', sm.id,
+      'manifestNumber', sm.payload->>'manifestNumber',
+      'voyageNumber', sm.payload->>'voyageNumber',
+      'vesselName', sm.payload->>'vesselName',
+      'shippingLine', COALESCE(NULLIF(sm.payload->>'shippingLine', ''), sl.full_name, sl.short_name),
+      'direction', sm.payload->>'direction',
+      'status', sm.payload->>'status',
       'source', 'NODE_CORE'
     ) AS document
-    FROM shipping_manifests
-    WHERE payload->>'sentToPortAt' IS NOT NULL 
-       OR payload->>'status' IN ('SENT_TO_PORT', 'PORT_APPROVED', 'RECONCILED')
-    ORDER BY created_at DESC`);
+    FROM shipping_manifests sm
+    LEFT JOIN shipping_line_accounts sla ON sla.user_id = sm.owner_id
+    LEFT JOIN shipping_lines sl ON sl.id = sla.shipping_line_id
+    WHERE sm.payload->>'sentToPortAt' IS NOT NULL 
+       OR sm.payload->>'status' IN ('SENT_TO_PORT', 'PORT_APPROVED', 'RECONCILED')
+    ORDER BY sm.created_at DESC`);
     return result.rows.map(r => r.document);
   }
   async approvePort(id: string, approvedBy = 'Cảng Tiên Sa'): Promise<any> {
