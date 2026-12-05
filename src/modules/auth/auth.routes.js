@@ -1,11 +1,23 @@
 'use strict';
 
 const { Router } = require('express');
-const { loginController, googleLoginController, logoutController, getMeController, forgotPasswordController, resetPasswordController } = require('./auth.controller');
+const { getCaptchaController, loginController, googleLoginController, logoutController, getMeController, forgotPasswordController, resetPasswordController } = require('./auth.controller');
 const { loginValidator, googleLoginValidator, forgotPasswordValidator, resetPasswordValidator } = require('./auth.validator');
 const { authenticate } = require('../../middlewares/authenticate');
 
 const router = Router();
+
+/**
+ * @swagger
+ * /api/auth/captcha:
+ *   get:
+ *     summary: Lấy mã xác thực CAPTCHA dạng SVG cho form đăng nhập
+ *     tags: [Auth]
+ *     responses:
+ *       200:
+ *         description: Trả về captchaId và ảnh SVG
+ */
+router.get('/captcha', getCaptchaController);
 
 /**
  * @swagger

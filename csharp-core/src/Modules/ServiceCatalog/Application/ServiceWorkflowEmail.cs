@@ -178,8 +178,8 @@ public sealed class ServiceWorkflowEmail(IConfiguration configuration) : IServic
             return;
         }
 
-        // Resend (HTTPS): EmailSettings:ResendApiKey; người gửi phải thuộc tên miền đã xác thực trong Resend
-        var resendKey = settings["ResendApiKey"];
+        // Resend (HTTPS): EmailSettings:ResendApiKey hoặc RESEND_API_KEY; người gửi phải thuộc tên miền đã xác thực trong Resend
+        var resendKey = settings["ResendApiKey"] ?? configuration["RESEND_API_KEY"];
         if (!string.IsNullOrWhiteSpace(resendKey))
         {
             if (!MailAddress.TryCreate(email, out _))

@@ -69,6 +69,7 @@ public interface IEmailService
 
 public class EmailService : IEmailService
 {
+    private static readonly HttpClient ResendHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
     private readonly IConfiguration _configuration;
     private readonly ILogger<EmailService> _logger;
 
@@ -82,12 +83,41 @@ public class EmailService : IEmailService
     {
         try
         {
+            var senderName = _configuration["EmailSettings:SenderName"] ?? "NexusPort";
+            var user = _configuration["EmailSettings:SmtpUser"];
+            var senderEmail = _configuration["EmailSettings:SenderEmail"] ?? user ?? "noreply@nexusport.io.vn";
+
+            // 1. Ưu tiên gửi qua Resend HTTPS API (cổng 443, không bị chặn SMTP trên Railway)
+            var resendKey = _configuration["EmailSettings:ResendApiKey"] ?? _configuration["RESEND_API_KEY"];
+            if (!string.IsNullOrWhiteSpace(resendKey))
+            {
+                var payload = new Dictionary<string, object?>
+                {
+                    ["from"] = $"{senderName} <{senderEmail}>",
+                    ["to"] = new[] { to },
+                    ["subject"] = subject,
+                    ["html"] = body,
+                };
+                using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.resend.com/emails")
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json"),
+                };
+                req.Headers.Add("Authorization", "Bearer " + resendKey.Trim());
+
+                using var res = await ResendHttp.SendAsync(req, cancellationToken);
+                if (res.IsSuccessStatusCode)
+                {
+                    _logger.LogInformation("Email sent successfully via Resend API to {To}", to);
+                    return;
+                }
+                var detail = await res.Content.ReadAsStringAsync(cancellationToken);
+                throw new HttpRequestException($"Resend API rejected ({(int)res.StatusCode}): {detail}");
+            }
+
+            // 2. Fallback về SMTP truyền thống (chạy local / máy chủ mở port 587)
             var host = _configuration["EmailSettings:SmtpHost"] ?? "smtp.gmail.com";
             var port = int.TryParse(_configuration["EmailSettings:SmtpPort"], out var p) ? p : 587;
-            var user = _configuration["EmailSettings:SmtpUser"];
             var pass = _configuration["EmailSettings:SmtpPass"];
-            var senderName = _configuration["EmailSettings:SenderName"] ?? "NexusPort";
-            var senderEmail = _configuration["EmailSettings:SenderEmail"] ?? user ?? "noreply@nexusport.com";
             var enableSsl = !bool.TryParse(_configuration["EmailSettings:EnableSsl"], out var ssl) || ssl;
 
             if (string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(pass))
@@ -112,7 +142,7 @@ public class EmailService : IEmailService
             mail.To.Add(to);
 
             await client.SendMailAsync(mail, cancellationToken);
-            _logger.LogInformation("Email sent successfully to {To}", to);
+            _logger.LogInformation("Email sent successfully via SMTP to {To}", to);
         }
         catch (Exception exception)
         {

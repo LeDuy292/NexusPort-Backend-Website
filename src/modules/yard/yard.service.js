@@ -1,6 +1,7 @@
 'use strict';
 
 const { Op } = require('sequelize');
+const { assertDriverHandedOver } = require('./gate-out-handover-guard');
 const { sequelize } = require('../../config/database');
 const { validate: isUuid } = require('uuid');
 const { YardGateOutRequest } = require('../../models/YardGateOutRequest');
@@ -511,6 +512,8 @@ async function createLiftOrder(id, { rtgCrane, rtgOperator }, userId) {
     throw err;
   }
 
+  await assertDriverHandedOver(request.container_id);
+
   if (rtgCrane) request.rtg_crane = rtgCrane;
   if (rtgOperator) request.rtg_operator = rtgOperator;
   request.flow_step = 1; // 1: Cẩu đang di chuyển
@@ -541,6 +544,7 @@ async function updateFlowStep(id, { step, note }, userId) {
     err.statusCode = 400;
     throw err;
   }
+  if (targetStep > 0) await assertDriverHandedOver(request.container_id);
 
   request.flow_step = targetStep;
   if (targetStep >= 1 && request.status === 'PENDING') {
