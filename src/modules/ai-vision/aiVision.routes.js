@@ -13,8 +13,8 @@ router.use(authenticate);
  */
 router.post('/extract-document', async (req, res, next) => {
   try {
-    const { imageBase64, docType } = req.body || {};
-    const result = await aiVisionService.extractDocument({ imageBase64, docType });
+    const { imageBase64, fileBase64, docType } = req.body || {};
+    const result = await aiVisionService.extractDocument({ imageBase64: imageBase64 || fileBase64, docType });
     return res.status(200).json({
       success: true,
       message: 'Trích xuất chứng từ bằng AI hoàn tất.',
