@@ -10,8 +10,28 @@ namespace NexusPort.Modules.ServiceCatalog.Application;
 
 public sealed class ServiceMailWorker(IServiceScopeFactory scopes,ILogger<ServiceMailWorker> logger):BackgroundService
 {
+    private static readonly SemaphoreSlim QueueSignal = new(0, 1);
+
+    public static void NotifyQueued()
+    {
+        if (QueueSignal.CurrentCount == 0)
+        {
+            try { QueueSignal.Release(); } catch (SemaphoreFullException) { }
+        }
+    }
+
+    private static TimeSpan ResolveIdleDelay()
+    {
+        var sleepFriendly = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("RAILWAY_ENVIRONMENT"))
+            && !string.Equals(Environment.GetEnvironmentVariable("SLEEP_FRIENDLY_WORKERS"), "false", StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(Environment.GetEnvironmentVariable("SLEEP_FRIENDLY_WORKERS"), "true", StringComparison.OrdinalIgnoreCase))
+            sleepFriendly = true;
+        return sleepFriendly ? TimeSpan.FromMinutes(15) : TimeSpan.FromSeconds(30);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var idleDelay = ResolveIdleDelay();
         while(!stoppingToken.IsCancellationRequested){
             var processed = false;
             try{
@@ -22,7 +42,7 @@ public sealed class ServiceMailWorker(IServiceScopeFactory scopes,ILogger<Servic
             catch(Exception error){logger.LogWarning("Service mail queue unavailable ({ErrorType}); will retry.",error.GetType().Name);}
             if (!processed)
             {
-                try{await Task.Delay(TimeSpan.FromSeconds(30),stoppingToken);}catch(OperationCanceledException){break;}
+                try{await QueueSignal.WaitAsync(idleDelay, stoppingToken);}catch(OperationCanceledException){break;}
             }
         }
     }

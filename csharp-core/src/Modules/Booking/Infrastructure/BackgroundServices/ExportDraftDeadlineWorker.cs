@@ -13,17 +13,24 @@ namespace NexusPort.Modules.Booking.Infrastructure.BackgroundServices;
 /// </summary>
 public sealed class ExportDraftDeadlineWorker(IServiceScopeFactory scopes, ILogger<ExportDraftDeadlineWorker> logger) : BackgroundService
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
+    private static TimeSpan ResolveInterval()
+    {
+        var sleepFriendly = (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("RAILWAY_ENVIRONMENT"))
+                && !string.Equals(Environment.GetEnvironmentVariable("SLEEP_FRIENDLY_WORKERS"), "false", StringComparison.OrdinalIgnoreCase))
+            || string.Equals(Environment.GetEnvironmentVariable("SLEEP_FRIENDLY_WORKERS"), "true", StringComparison.OrdinalIgnoreCase);
+        return sleepFriendly ? TimeSpan.FromMinutes(15) : TimeSpan.FromMinutes(5);
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var interval = ResolveInterval();
         try { await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken); } catch (OperationCanceledException) { return; }
         while (!stoppingToken.IsCancellationRequested)
         {
             try { await AcceptOverdueDrafts(stoppingToken); }
             catch (OperationCanceledException) { return; }
             catch (Exception ex) { logger.LogWarning(ex, "Không xử lý được các draft B/L quá hạn xác nhận."); }
-            try { await Task.Delay(Interval, stoppingToken); } catch (OperationCanceledException) { return; }
+            try { await Task.Delay(interval, stoppingToken); } catch (OperationCanceledException) { return; }
         }
     }
 
