@@ -67,9 +67,15 @@ async def allow_private_network(request, call_next):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
     return response
 
-# Pipeline tái sử dụng từ hw_service
-pipeline = hw_service.pipeline or SmartPortGatePipeline()
-esp32 = hw_service.esp32 or ESP32Controller()
+# Pipeline tái sử dụng duy nhất 1 instance chung giữa main.py và hw_service (tránh load model ONNX 2 lần tốn gấp đôi RAM)
+if hw_service.pipeline is None:
+    hw_service.pipeline = SmartPortGatePipeline()
+pipeline = hw_service.pipeline
+_cloud_no_hw = (
+    os.getenv("DISABLE_HARDWARE_GATE", "").lower() == "true"
+    or (bool(os.getenv("RAILWAY_ENVIRONMENT")) and os.getenv("ENABLE_HARDWARE_GATE", "").lower() != "true")
+)
+esp32 = hw_service.esp32 or (None if _cloud_no_hw else ESP32Controller())
 
 
 def broadcast_to_gate_officers(result: dict, overview_base64: Optional[str] = None):

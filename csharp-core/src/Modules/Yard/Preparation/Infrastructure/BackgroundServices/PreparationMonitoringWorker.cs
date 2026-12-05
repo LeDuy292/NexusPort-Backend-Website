@@ -26,9 +26,13 @@ public class PreparationMonitoringWorker : BackgroundService
     {
         _logger.LogInformation("PreparationMonitoringWorker started.");
 
+        var sleepFriendly = (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("RAILWAY_ENVIRONMENT"))
+                && !string.Equals(Environment.GetEnvironmentVariable("SLEEP_FRIENDLY_WORKERS"), "false", StringComparison.OrdinalIgnoreCase))
+            || string.Equals(Environment.GetEnvironmentVariable("SLEEP_FRIENDLY_WORKERS"), "true", StringComparison.OrdinalIgnoreCase);
+
         while (!stoppingToken.IsCancellationRequested)
         {
-            int intervalSeconds = 60;
+            int intervalSeconds = sleepFriendly ? 900 : 60;
 
             try
             {
@@ -39,7 +43,7 @@ public class PreparationMonitoringWorker : BackgroundService
                 var config = await db.Set<PreparationConfig>().FirstOrDefaultAsync(stoppingToken);
                 if (config != null)
                 {
-                    intervalSeconds = Math.Max(5, config.DelayCheckIntervalSeconds);
+                    intervalSeconds = Math.Max(sleepFriendly ? 900 : 5, config.DelayCheckIntervalSeconds);
                 }
 
                 var now = DateTimeOffset.UtcNow;
