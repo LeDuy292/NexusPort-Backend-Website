@@ -182,11 +182,15 @@ async function createBlSource({ blNumber, manifest, voyage, company, actor, cont
     let [source] = await q('SELECT id, carrier_id FROM export_bookings WHERE upper(booking_no) = upper(:no) LIMIT 1 FOR UPDATE', { no: blNumber });
     if (source && source.carrier_id !== company.id) throw httpError(409, `Số vận đơn ${blNumber} đã được dùng cho chủ hàng khác.`);
     if (!source) {
+      const requestHash = crypto
+        .createHash('sha256')
+        .update(`bl-source:${manifest.id}:${blNumber}:${company.id}`)
+        .digest('hex');
       [source] = await q(
-        `INSERT INTO export_bookings (id, voyage_id, booking_no, bl_number, container_type_code, quantity, commodity_description, status, created_by,
+        `INSERT INTO export_bookings (id, request_id, request_hash, voyage_id, booking_no, bl_number, container_type_code, quantity, commodity_description, status, created_by,
                                       carrier_id, line_user_id, shipper_name, port_of_discharge, total_qty, port_status, manifest_id)
-         VALUES (gen_random_uuid(), :voyage, :no, :no, 'MIXED', :qty, :cargo, 'ContainersDeclared', :me, :company, :me, :shipper, :pod, :qty, 'Accepted', :m) RETURNING id`,
-        { voyage: voyageId, no: blNumber, qty: Math.min(Math.max(containers.length, 1), 50), cargo, me: actor.id, company: company.id,
+         VALUES (gen_random_uuid(), gen_random_uuid(), :reqHash, :voyage, :no, :no, 'MIXED', :qty, :cargo, 'ContainersDeclared', :me, :company, :me, :shipper, :pod, :qty, 'Accepted', :m) RETURNING id`,
+        { reqHash: requestHash, voyage: voyageId, no: blNumber, qty: Math.min(Math.max(containers.length, 1), 50), cargo: cargo || 'Theo bản khai hàng hóa', me: actor.id, company: company.id,
           shipper: company.company_name || null, pod: (voyage && voyage.pod) || null, m: manifest.id },
       );
       created = true;
