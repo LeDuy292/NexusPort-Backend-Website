@@ -736,16 +736,10 @@ public class YardDischargeService : IYardDischargeService
                         _ => "HEAVY"
                     };
 
-                    if (!isPreAllocated || string.IsNullOrEmpty(reservedSlot))
+                    // Giữ nguyên vị trí bãi đã xếp sẵn từ đầu; không tự động xếp lại sang ô tạm A01 khi đối soát Tally
+                    if (!string.IsNullOrEmpty(reservedSlot))
                     {
-                        var idx = list.Count;
-                        var is20 = (isoType ?? "").StartsWith("20");
-                        var bay = is20 ? (1 + (idx % 16) * 2) : (2 + (idx % 8) * 4);
-                        var row = 1 + (idx % 4);
-                        reservedSlot = $"A01-{bay:D2}-{row:D2}-1";
-                        allocationScore = 50;
-                        allocationReason = "Tập kết tạm tại Khu A sau khi dỡ tàu - Chờ kiểm tra Tally & đối soát trước khi phân bổ";
-                        isPreAllocated = false;
+                        isPreAllocated = true;
                     }
 
                     var dischargeStatus = c.TryGetProperty("dischargeStatus", out var ds) ? ds.GetString() : "PLANNED";
@@ -861,75 +855,66 @@ public class YardDischargeService : IYardDischargeService
     {
         var allocDict = allocations.ToDictionary(a => a.ContainerNumber, StringComparer.OrdinalIgnoreCase);
 
-        // Parse JSON mutable representation
+        if (!payload.TryGetProperty("bills", out var billsProp) || billsProp.ValueKind != JsonValueKind.Array)
+            return;
+
+        // Chỉ cập nhật riêng nhánh payload->'bills' bằng jsonb_set để tuyệt đối không ghi đè mất status / portApprovalStatus / generatedBookings
         using var stream = new System.IO.MemoryStream();
         using (var writer = new Utf8JsonWriter(stream))
         {
-            writer.WriteStartObject();
-            foreach (var prop in payload.EnumerateObject())
+            writer.WriteStartArray();
+            foreach (var bill in billsProp.EnumerateArray())
             {
-                if (prop.NameEquals("bills") && prop.Value.ValueKind == JsonValueKind.Array)
+                writer.WriteStartObject();
+                foreach (var bProp in bill.EnumerateObject())
                 {
-                    writer.WriteStartArray("bills");
-                    foreach (var bill in prop.Value.EnumerateArray())
+                    if (bProp.NameEquals("containers") && bProp.Value.ValueKind == JsonValueKind.Array)
                     {
-                        writer.WriteStartObject();
-                        foreach (var bProp in bill.EnumerateObject())
+                        writer.WriteStartArray("containers");
+                        foreach (var cont in bProp.Value.EnumerateArray())
                         {
-                            if (bProp.NameEquals("containers") && bProp.Value.ValueKind == JsonValueKind.Array)
+                            writer.WriteStartObject();
+                            string contNo = "";
+                            foreach (var cProp in cont.EnumerateObject())
                             {
-                                writer.WriteStartArray("containers");
-                                foreach (var cont in bProp.Value.EnumerateArray())
-                                {
-                                    writer.WriteStartObject();
-                                    string contNo = "";
-                                    foreach (var cProp in cont.EnumerateObject())
-                                    {
-                                        if (cProp.NameEquals("containerNumber")) contNo = cProp.Value.GetString() ?? "";
-                                        if (cProp.NameEquals("reservedSlot") || cProp.NameEquals("allocationScore") || cProp.NameEquals("allocationReason") || cProp.NameEquals("dischargeStatus") || cProp.NameEquals("isPreAllocated"))
-                                            continue;
-                                        cProp.WriteTo(writer);
-                                    }
-                                    if (allocDict.TryGetValue(contNo, out var allocated))
-                                    {
-                                        writer.WriteString("reservedSlot", allocated.ReservedSlot);
-                                        writer.WriteBoolean("isPreAllocated", true);
-                                        writer.WriteNumber("allocationScore", allocated.AllocationScore);
-                                        writer.WriteString("allocationReason", allocated.AllocationReason);
-                                        writer.WriteString("dischargeStatus", allocated.DischargeStatus);
-                                    }
-                                    writer.WriteEndObject();
-                                }
-                                writer.WriteEndArray();
+                                if (cProp.NameEquals("containerNumber")) contNo = cProp.Value.GetString() ?? "";
+                                if (cProp.NameEquals("reservedSlot") || cProp.NameEquals("allocationScore") || cProp.NameEquals("allocationReason") || cProp.NameEquals("dischargeStatus") || cProp.NameEquals("isPreAllocated"))
+                                    continue;
+                                cProp.WriteTo(writer);
                             }
-                            else
+                            if (allocDict.TryGetValue(contNo, out var allocated))
                             {
-                                bProp.WriteTo(writer);
+                                writer.WriteString("reservedSlot", allocated.ReservedSlot);
+                                writer.WriteBoolean("isPreAllocated", true);
+                                writer.WriteNumber("allocationScore", allocated.AllocationScore);
+                                writer.WriteString("allocationReason", allocated.AllocationReason);
+                                writer.WriteString("dischargeStatus", allocated.DischargeStatus);
                             }
+                            writer.WriteEndObject();
                         }
-                        writer.WriteEndObject();
+                        writer.WriteEndArray();
                     }
-                    writer.WriteEndArray();
+                    else
+                    {
+                        bProp.WriteTo(writer);
+                    }
                 }
-                else
-                {
-                    prop.WriteTo(writer);
-                }
+                writer.WriteEndObject();
             }
-            writer.WriteEndObject();
+            writer.WriteEndArray();
         }
 
-        var updatedJson = System.Text.Encoding.UTF8.GetString(stream.ToArray());
+        var updatedBillsJson = System.Text.Encoding.UTF8.GetString(stream.ToArray());
 
         await _context.Database.OpenConnectionAsync(cancellationToken);
         try
         {
             var conn = _context.Database.GetDbConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "UPDATE shipping_manifests SET payload = @payload::jsonb, revision = revision + 1 WHERE id = @id";
+            cmd.CommandText = "UPDATE shipping_manifests SET payload = jsonb_set(payload, '{bills}', @bills::jsonb, true), revision = revision + 1 WHERE id = @id";
             var pJson = cmd.CreateParameter();
-            pJson.ParameterName = "@payload";
-            pJson.Value = updatedJson;
+            pJson.ParameterName = "@bills";
+            pJson.Value = updatedBillsJson;
             cmd.Parameters.Add(pJson);
 
             var pId = cmd.CreateParameter();
