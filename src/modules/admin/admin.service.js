@@ -71,7 +71,7 @@ async function getOverview() {
 
 async function getReports(days) {
   const span = Math.min(Math.max(Number(days) || 30, 7), 180);
-  const [daily, byStatus, topCarriers, byLine, blocks, revenueDaily, gateByGate, incidentsByType] = await Promise.all([
+  const [daily, byStatus, topCarriers, byLine, blocks, revenueDaily, gateByGate, incidentsByType, tttRows, reeferRows, shiftingRows] = await Promise.all([
     safe(run(`SELECT d::date AS day,
                      (SELECT count(*) FROM bookings b WHERE (b.created_at AT TIME ZONE '${TZ}')::date = d::date)::int AS bookings,
                      (SELECT count(*) FROM gate_transactions g WHERE g.gate_type = 'gate_in' AND g.status = 'completed' AND (g.checked_at AT TIME ZONE '${TZ}')::date = d::date)::int AS gate_in,
@@ -90,12 +90,46 @@ async function getReports(days) {
     safe(run(`SELECT COALESCE(gt.name, 'Chưa xác định') AS name, count(*)::int AS n FROM gate_transactions g LEFT JOIN gates gt ON gt.id = g.gate_id
                WHERE g.checked_at >= now() - (:span || ' days')::interval GROUP BY 1 ORDER BY n DESC`, { span }), []),
     safe(run(`SELECT incident_type AS name, count(*)::int AS n FROM yard_incident_reports WHERE reported_at >= now() - (:span || ' days')::interval GROUP BY 1 ORDER BY n DESC LIMIT 8`, { span }), []),
+    safe(run(`SELECT ROUND(AVG(EXTRACT(EPOCH FROM (out_tx.checked_at - in_tx.checked_at)) / 60.0)::numeric, 1)::float AS avg_minutes,
+                     count(*)::int AS samples
+                FROM (SELECT booking_id, min(checked_at) AS checked_at FROM gate_transactions WHERE gate_type = 'gate_in' AND status = 'completed' AND booking_id IS NOT NULL GROUP BY booking_id) in_tx
+                JOIN (SELECT booking_id, max(checked_at) AS checked_at FROM gate_transactions WHERE gate_type = 'gate_out' AND status = 'completed' AND booking_id IS NOT NULL GROUP BY booking_id) out_tx
+                  ON out_tx.booking_id = in_tx.booking_id
+               WHERE out_tx.checked_at > in_tx.checked_at
+                 AND out_tx.checked_at >= now() - (:span || ' days')::interval`, { span }), [{ avg_minutes: null, samples: 0 }]),
+    safe(run(`SELECT
+                (SELECT count(*)::int FROM reefer_power_sessions WHERE ended_at IS NULL) AS active_sessions,
+                (SELECT count(*)::int FROM reefer_alerts WHERE resolved_at IS NULL) AS open_alerts`), [{ active_sessions: 0, open_alerts: 0 }]),
+    safe(run(`SELECT
+                COALESCE(sum(amount) FILTER (WHERE status = 'PAID'), 0)::bigint AS paid_amount,
+                COALESCE(sum(amount) FILTER (WHERE status <> 'PAID'), 0)::bigint AS unpaid_amount,
+                count(*)::int AS total_count
+                FROM yard_shifting_charges
+               WHERE created_at >= now() - (:span || ' days')::interval`, { span }), [{ paid_amount: 0, unpaid_amount: 0, total_count: 0 }]),
   ]);
   const sum = (arr, k) => arr.reduce((s, r) => s + Number(r[k] || 0), 0);
+  const totalSlots = sum(blocks, 'total');
+  const usedSlots = sum(blocks, 'used');
+  const occupancyPct = totalSlots > 0 ? Math.round((usedSlots / totalSlots) * 1000) / 10 : 0;
+  const ttt = tttRows[0] || { avg_minutes: null, samples: 0 };
+  const reefer = reeferRows[0] || { active_sessions: 0, open_alerts: 0 };
+  const shifting = shiftingRows[0] || { paid_amount: 0, unpaid_amount: 0, total_count: 0 };
   return {
     days: span,
     generatedAt: new Date().toISOString(),
     totals: { bookings: sum(daily, 'bookings'), gateIn: sum(daily, 'gate_in'), gateOut: sum(daily, 'gate_out'), revenue: sum(revenueDaily, 'amount') },
+    kpi: {
+      avgTurnaroundMinutes: ttt.avg_minutes != null ? Number(ttt.avg_minutes) : null,
+      turnaroundSamples: Number(ttt.samples || 0),
+      yardOccupancyPct: occupancyPct,
+      usedSlots,
+      totalSlots,
+      activeReeferSessions: Number(reefer.active_sessions || 0),
+      openReeferAlerts: Number(reefer.open_alerts || 0),
+      shiftingPaidAmount: Number(shifting.paid_amount || 0),
+      shiftingUnpaidAmount: Number(shifting.unpaid_amount || 0),
+      shiftingCount: Number(shifting.total_count || 0),
+    },
     daily: daily.map((d, i) => ({ day: d.day, bookings: d.bookings, gateIn: d.gate_in, gateOut: d.gate_out, revenue: Number(revenueDaily[i]?.amount || 0) })),
     bookingStatus: byStatus,
     topCarriers,
