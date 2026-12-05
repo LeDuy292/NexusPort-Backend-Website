@@ -17,6 +17,9 @@
     "openapi:check": "jest tests/openapi.contract.test.js --runInBand --forceExit",
     "test:coverage": "jest --runInBand --forceExit --detectOpenHandles --coverage",
     "seed": "node src/scripts/seed.js",
+    "db:init": "node database/scripts/db-init.cjs",
+    "db:backup": "node database/scripts/db-backup-s3.cjs",
+    "test:smoke": "node scripts/e2e-smoke-test.cjs",
     "lint": "eslint src/ --ext .js"
   },
   "keywords": [
