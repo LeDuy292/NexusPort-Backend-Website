@@ -6,6 +6,7 @@ const { v4: uuidv4 } = require('uuid');
 const { sequelize } = require('../../config/database');
 const { YardGateOutRequest } = require('../../models/YardGateOutRequest');
 const shippingLineService = require('../shipping-line/shippingLine.service');
+const { assertDriverHandedOver } = require('./gate-out-handover-guard');
 const {
   emitContainerReadyForGateOut,
   emitContainerGatedOut,
@@ -23,6 +24,55 @@ function formatDate(date) {
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
   return `${yyyy}${mm}${dd}`;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Bãi xác nhận xe ra cổng thì lệnh xe (bookings), giao dịch cổng (gate_transactions) và container
+ * cũng phải chuyển sang "đã ra cổng". Trước đây chỉ yêu cầu của bãi được đóng nên tài xế vẫn thấy
+ * chuyến ở bước giao nhận container, đơn ePort không bao giờ hoàn tất.
+ * Chỉ ghi khi container có lượt Gate In hoàn tất chưa có Gate Out sau đó; lỗi không làm hỏng việc đóng lệnh bãi.
+ */
+async function syncCoreGateOut(containerNo, gateId, userId) {
+  const contNo = String(containerNo || '').trim().toUpperCase();
+  if (!contNo) return;
+  try {
+    await sequelize.transaction(async (transaction) => {
+      const [gin] = await sequelize.query(`
+        SELECT g.id, g.booking_id, g.driver_id, g.truck_id, g.checked_at, b.vehicle_plate
+        FROM gate_transactions g JOIN bookings b ON b.id = g.booking_id
+        WHERE upper(g.container_number) = :contNo AND g.gate_type = 'gate_in' AND g.status = 'completed'
+        ORDER BY g.checked_at DESC LIMIT 1`, { replacements: { contNo }, type: 'SELECT', transaction });
+      if (!gin) return;
+      const [already] = await sequelize.query(`
+        SELECT 1 AS x FROM gate_transactions WHERE booking_id = :bid AND gate_type = 'gate_out' AND status = 'completed'
+          AND checked_at >= :since LIMIT 1`, { replacements: { bid: gin.booking_id, since: gin.checked_at }, type: 'SELECT', transaction });
+      if (!already) {
+        let outGate = UUID_RE.test(String(gateId || '')) ? gateId : null;
+        if (outGate) {
+          const [ok] = await sequelize.query('SELECT 1 AS x FROM gates WHERE id = :id', { replacements: { id: outGate }, type: 'SELECT', transaction });
+          if (!ok) outGate = null;
+        }
+        if (!outGate) {
+          const [g] = await sequelize.query(`SELECT id FROM gates WHERE is_active AND (code = 'GATE-02' OR name ILIKE '%ra%') ORDER BY (code = 'GATE-02') DESC LIMIT 1`, { type: 'SELECT', transaction });
+          outGate = g?.id || null;
+        }
+        if (outGate) {
+          await sequelize.query(`
+            INSERT INTO gate_transactions(id, booking_id, gate_id, driver_id, truck_id, gate_type, status, plate_number_detected, checked_at, completed_at, container_number)
+            VALUES (:id, :bid, :gate, :driver, :truck, 'gate_out', 'completed', :plate, now(), now(), :contNo)`,
+          { replacements: { id: uuidv4(), bid: gin.booking_id, gate: outGate, driver: gin.driver_id, truck: gin.truck_id, plate: gin.vehicle_plate || null, contNo }, transaction });
+        }
+      }
+      await sequelize.query(`UPDATE containers SET status = 'gate_out'::container_status, left_at = now(), updated_at = now()
+        WHERE upper(trim(container_no)) = :contNo AND (left_at IS NULL OR left_at < :since)`, { replacements: { contNo, since: gin.checked_at }, transaction });
+      await sequelize.query(`UPDATE bookings SET trip_status = 'Completed', updated_at = now()
+        WHERE id = :bid AND trip_status IS DISTINCT FROM 'Completed'`, { replacements: { bid: gin.booking_id }, transaction });
+    });
+  } catch (error) {
+    console.warn('[Confirm Gate Out] đồng bộ lệnh xe thất bại:', error.message);
+  }
 }
 
 /**
@@ -417,6 +467,8 @@ class GateOutDeliveryService {
       throw err;
     }
 
+    await assertDriverHandedOver(yardReq.container_id);
+
     // Khóa bất biến: Không cho phép chỉnh sửa hoặc cấp lại phiếu e-EIR khi đã phát hành/in
     if (yardReq.flow_step >= 4 || yardReq.status === 'READY_FOR_GATE_OUT' || yardReq.status === 'COMPLETED') {
       const existingRef = yardReq.note?.match(/EIR-OUT-[A-Z0-9-]+/)?.[0] || 'EIR-RELEASED';
@@ -677,6 +729,8 @@ class GateOutDeliveryService {
       throw err;
     }
 
+    await assertDriverHandedOver(yardReq.container_id);
+
     // 2. NGOẠI LỆ PHÚT CHÓT: Bị giữ phút chót (nhận được EDoHeld hoặc EDoCancelled)
     // Hạ container lại đúng vị trí, hủy giao, thông báo
     const targetCont = yardReq.container_id;
@@ -759,6 +813,9 @@ class GateOutDeliveryService {
 
     // 4.1. GIẢI PHÓNG TOÀN DIỆN VỊ TRÍ KHỎI SƠ ĐỒ BÃI 2D
     await releaseYardSlotForGatedOutContainer(yardReq.container_id, yardReq.yard_slot);
+
+    // 4.2. ĐỒNG BỘ LỆNH XE: ghi giao dịch cổng ra, container rời cảng, chuyến xe hoàn thành
+    await syncCoreGateOut(yardReq.container_id, gateId, userId);
 
     // 5. PHÁT SỰ KIỆN REALTIME: ContainerGatedOut
     const gatedOutPayload = {
@@ -921,4 +978,6 @@ class GateOutDeliveryService {
   }
 }
 
-module.exports = new GateOutDeliveryService();
+const service = new GateOutDeliveryService();
+service.syncCoreGateOut = syncCoreGateOut;
+module.exports = service;

@@ -88,6 +88,12 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
           d.source_snapshot->>'bookingNumber',NULLIF(d.content->'source'->>'referenceNumber',''),'Chưa chọn hồ sơ') AS "sourceLabel",
         COALESCE(to_jsonb(c)->>'company_name',to_jsonb(c)->>'name','Doanh nghiệp') AS "companyName",
         jsonb_array_length(d.container_snapshots) AS "containerCount",
+        (o.status='APPROVED' AND jsonb_array_length(d.container_snapshots)>0 AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(d.container_snapshots) cs
+          WHERE NOT (
+            EXISTS(SELECT 1 FROM containers xc WHERE upper(xc.container_no)=upper(cs->>'containerNumber') AND xc.left_at IS NOT NULL AND xc.left_at>d.created_at)
+            OR EXISTS(SELECT 1 FROM gate_transactions xg WHERE upper(xg.container_number)=upper(cs->>'containerNumber') AND xg.gate_type='gate_out' AND xg.status='completed' AND xg.checked_at>d.created_at)
+            OR EXISTS(SELECT 1 FROM export_booking_containers xe WHERE upper(xe.container_no)=upper(cs->>'containerNumber') AND xe.loaded_at IS NOT NULL AND xe.loaded_at>d.created_at)))) AS "isCompleted",
         CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN bill.total ELSE r.total END AS total,r.currency,
         COALESCE(r.snapshot->>'pricingMode','LEGACY') AS "pricingMode",
         CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN CASE WHEN o.status IN ('CANCELLED','REJECTED') THEN o.status WHEN bill.id IS NULL THEN 'AWAITING' ELSE 'PUBLISHED' END ELSE 'LEGACY' END AS "pricingStatus",
