@@ -74,7 +74,9 @@ void beep(int times, int durationMs, int pauseMs) {
 // ══════════════════════════════════════════════════════════
 void openGateIN() {
   if (gateOpenIN) {
-    openedAtIN = millis(); // Gia hạn thêm 30s
+    openedAtIN = millis(); // Gia hạn thêm 30s và đảm bảo servo giữ đúng góc 90°
+    servoIN.write(90);
+    Serial.println("STATUS:OPENED_IN");
     return;
   }
 
@@ -115,6 +117,8 @@ void closeGateIN() {
 void openGateOUT() {
   if (gateOpenOUT) {
     openedAtOUT = millis();
+    servoOUT.write(90);
+    Serial.println("STATUS:OPENED_OUT");
     return;
   }
 

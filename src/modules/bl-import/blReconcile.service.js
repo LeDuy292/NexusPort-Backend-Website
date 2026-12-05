@@ -27,14 +27,23 @@ const STATE_LABEL = {
   IMPORT: { NOT_FOUND: 'Chưa có trong hệ thống cảng', EXPECTED: 'Chưa về cảng', DISCHARGED: 'Đã dỡ, đang ở bãi', RELEASED: 'Đã giao khỏi bãi' },
 };
 
-function stateOf(direction, port, loaded) {
+function stateOf(direction, port, booking) {
+  if (direction === 'EXPORT') {
+    if (booking) {
+      if (booking.status === 'Loaded' || Boolean(booking.loaded_at)) return 'LOADED';
+      if (booking.status === 'GateIn' || Boolean(booking.gate_in_at)) return 'AT_PORT';
+      // Container thuộc vận đơn xuất mới nhưng chưa hề Gate-In vào cổng
+      if (booking.status === 'Expected' && !booking.gate_in_at) return 'EXPECTED';
+    }
+    if (!port) return 'NOT_FOUND';
+    const status = String(port.status || '');
+    const left = Boolean(port.left_at) || ['gate_out', 'left', 'released', 'loaded'].includes(status);
+    if (left) return 'LOADED';
+    return ['gate_in', 'in_yard', 'reserved'].includes(status) ? 'AT_PORT' : 'EXPECTED';
+  }
   if (!port) return 'NOT_FOUND';
   const status = String(port.status || '');
   const left = Boolean(port.left_at) || ['gate_out', 'left', 'released', 'loaded'].includes(status);
-  if (direction === 'EXPORT') {
-    if (loaded || left) return 'LOADED';
-    return ['gate_in', 'in_yard', 'reserved'].includes(status) ? 'AT_PORT' : 'EXPECTED';
-  }
   if (left) return 'RELEASED';
   return ['discharged', 'in_yard'].includes(status) ? 'DISCHARGED' : 'EXPECTED';
 }
@@ -50,8 +59,13 @@ async function containerStates(bl) {
         { replacements: { nos: wanted }, type: QueryTypes.SELECT },
       ),
       sequelize.query(
-        `SELECT upper(container_no) AS no, status, loaded_at, gate_in_at FROM export_booking_containers WHERE upper(container_no) IN (:nos)`,
-        { replacements: { nos: wanted }, type: QueryTypes.SELECT },
+        `SELECT upper(ebc.container_no) AS no, ebc.status, ebc.loaded_at, ebc.gate_in_at
+           FROM export_booking_containers ebc
+           JOIN export_bookings eb ON eb.id = ebc.export_booking_id
+          WHERE upper(ebc.container_no) IN (:nos)
+            AND (upper(eb.bl_number) = upper(:blNo) OR upper(eb.booking_no) = upper(:blNo))
+          ORDER BY ebc.gate_in_at DESC NULLS LAST`,
+        { replacements: { nos: wanted, blNo: normNo(bl.blNumber) }, type: QueryTypes.SELECT },
       ),
     ])
     : [[], []];
@@ -62,7 +76,7 @@ async function containerStates(bl) {
     const no = normNo(c.containerNumber || c.containerNo);
     const port = portBy.get(no) || null;
     const booking = loadedBy.get(no) || null;
-    const state = stateOf(direction, port, booking?.status === 'Loaded' || Boolean(booking?.loaded_at));
+    const state = stateOf(direction, port, booking);
     const issues = [];
     const blSeal = String(c.sealNumber || c.sealNo || '').trim();
     // Chỉ đối chiếu seal / khối lượng khi container đã thực sự có mặt tại cảng (đã cân, đã kiểm seal).
@@ -143,21 +157,25 @@ async function myBills(user) {
         { replacements: { nos: allNos }, type: QueryTypes.SELECT },
       ),
       sequelize.query(
-        `SELECT upper(container_no) AS no, status, loaded_at FROM export_booking_containers WHERE upper(container_no) IN (:nos)`,
+        `SELECT upper(ebc.container_no) AS no, upper(COALESCE(eb.bl_number, eb.booking_no)) AS bl_no, ebc.status, ebc.loaded_at, ebc.gate_in_at
+           FROM export_booking_containers ebc
+           JOIN export_bookings eb ON eb.id = ebc.export_booking_id
+          WHERE upper(ebc.container_no) IN (:nos)`,
         { replacements: { nos: allNos }, type: QueryTypes.SELECT },
       ),
     ])
     : [[], []];
   const portBy = new Map(ports.map((p) => [p.no, p]));
-  const loadedBy = new Map(loadedRows.map((p) => [p.no, p]));
+  const loadedBy = new Map(loadedRows.map((p) => [`${p.bl_no}:${p.no}`, p]));
   return mine.map((b) => {
     const direction = String(b.direction).toUpperCase();
     // Hoàn tất: hàng xuất đã xếp lên tàu hết; hàng nhập đã giao khỏi bãi hết
     const finished = direction === 'EXPORT' ? 'LOADED' : 'RELEASED';
     const nos = (b.containers || []).map((c) => normNo(c.containerNumber || c.containerNo)).filter(Boolean);
+    const blKey = normNo(b.blNumber);
     const completed = nos.length > 0 && nos.every((no) => {
-      const booking = loadedBy.get(no);
-      return stateOf(direction, portBy.get(no) || null, booking?.status === 'Loaded' || Boolean(booking?.loaded_at)) === finished;
+      const booking = loadedBy.get(`${blKey}:${no}`) || null;
+      return stateOf(direction, portBy.get(no) || null, booking) === finished;
     });
     return {
       blNumber: b.blNumber, direction, status: b.status, blType: b.blType, voyageNumber: b.voyageNumber, vesselName: b.vesselName,
