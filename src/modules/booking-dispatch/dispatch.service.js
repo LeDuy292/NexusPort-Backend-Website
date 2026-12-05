@@ -416,10 +416,12 @@ async function syncManifestGateBookings() {
             syncedContainerKeys.add(contNo);
           }
 
+          // Container có nhiều đơn mở: ưu tiên đơn mới nhất (activeByKey giữ đơn cập nhật gần nhất),
+          // đơn cũ gắn sẵn trong booking chỉ dùng khi không còn đơn mới nào cho container này.
           const matchedEport =
-            (gb?.eportOrderId && contNo && activeByOrderCont.get(`${gb.eportOrderId}:${contNo}`)) ||
             (contNo && activeByKey.get(`${dir}:${contNo}`)) ||
             (contNo && activeByKey.get(contNo)) ||
+            (gb?.eportOrderId && contNo && activeByOrderCont.get(`${gb.eportOrderId}:${contNo}`)) ||
             null;
 
           if (matchedEport) {
@@ -599,4 +601,4 @@ async function act(userId, role, bookingId, action, input = {}) {
     return decorate(updated, now);
   });
 }
-module.exports = { act, syncManifestGateBookings };
+module.exports = { act, syncManifestGateBookings, extractEportRegistrationTrips };

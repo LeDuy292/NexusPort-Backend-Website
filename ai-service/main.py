@@ -14,6 +14,7 @@ logging.basicConfig(
 )
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, WebSocket, WebSocketDisconnect, Query
 from fastapi.responses import StreamingResponse
+import inspect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -46,13 +47,16 @@ app = FastAPI(
 )
 
 # CORS cho phép Frontend và Backend .NET kết nối
-app.add_middleware(
-    CORSMiddleware,
+_cors_options = dict(
     allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Starlette mới từ chối preflight "Private Network Access" nếu không bật tùy chọn này (trả 400)
+if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
+    _cors_options["allow_private_network"] = True
+app.add_middleware(CORSMiddleware, **_cors_options)
 
 
 @app.middleware("http")
