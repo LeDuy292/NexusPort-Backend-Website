@@ -66,26 +66,32 @@ function validateAndFixIso6346(raw) {
   };
 }
 
-function decodeBase64Image(imageBase64) {
+function decodeBase64Document(imageBase64) {
   if (!imageBase64 || typeof imageBase64 !== 'string') {
-    const err = new Error('Thiếu dữ liệu ảnh đầu vào (imageBase64).');
+    const err = new Error('Thiếu dữ liệu tệp đầu vào (imageBase64).');
     err.statusCode = 400;
     throw err;
   }
   const trimmed = imageBase64.trim();
+  const isPdfDataUrl = /^data:application\/pdf/i.test(trimmed);
   const base64Part = trimmed.includes(',') ? trimmed.split(',').pop() : trimmed;
   const buf = Buffer.from(base64Part, 'base64');
   if (!buf || buf.length < 64) {
-    const err = new Error('Dữ liệu ảnh không hợp lệ hoặc quá nhỏ.');
+    const err = new Error('Dữ liệu tệp không hợp lệ hoặc quá nhỏ.');
     err.statusCode = 400;
     throw err;
   }
   if (buf.length > 8 * 1024 * 1024) {
-    const err = new Error('Ảnh vượt quá giới hạn 8MB. Vui lòng nén hoặc chọn ảnh nhỏ hơn.');
+    const err = new Error('Tệp vượt quá giới hạn 8MB. Vui lòng nén hoặc chọn tệp nhỏ hơn.');
     err.statusCode = 413;
     throw err;
   }
-  return buf;
+  const isPdfMagic = buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+  return { buffer: buf, isPdf: isPdfDataUrl || isPdfMagic };
+}
+
+function decodeBase64Image(imageBase64) {
+  return decodeBase64Document(imageBase64).buffer;
 }
 
 function getAzureConfig() {
@@ -228,11 +234,102 @@ function parseVnDate(str) {
 }
 
 /**
- * 1. AI IDP: Trích xuất thông tin chứng từ ePort (B/L, eDO, Booking Note, Tờ khai Hải quan, Cà vẹt, GPLX/CCCD).
+ * Gọi Azure Computer Vision v3.2 Read API cho tệp PDF (hỗ trợ nhiều trang).
  */
-async function extractDocument({ imageBase64, docType = 'AUTO' }) {
-  const buffer = decodeBase64Image(imageBase64);
-  const analysis = await analyzeWithAzureVision(buffer, ['read']);
+async function analyzePdfWithAzureRead(pdfBuffer) {
+  const { endpoint, key, configured } = getAzureConfig();
+  if (!configured) {
+    const err = new Error('Dịch vụ Azure AI Vision chưa được cấu hình (thiếu AZURE_VISION_ENDPOINT / AZURE_VISION_KEY).');
+    err.statusCode = 503;
+    throw err;
+  }
+
+  const submitUrl = `${endpoint}/vision/v3.2/read/analyze?pages=1-5`;
+  const submitRes = await fetch(submitUrl, {
+    method: 'POST',
+    headers: {
+      'Ocp-Apim-Subscription-Key': key,
+      'Content-Type': 'application/pdf',
+    },
+    body: pdfBuffer,
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!submitRes.ok) {
+    const errData = await submitRes.json().catch(() => ({}));
+    const detail = errData?.error?.message || `HTTP ${submitRes.status}`;
+    const err = new Error(`Azure AI Vision từ chối xử lý PDF: ${detail}`);
+    err.statusCode = 502;
+    throw err;
+  }
+
+  const operationLocation = submitRes.headers.get('operation-location') || submitRes.headers.get('Operation-Location');
+  if (!operationLocation) {
+    const err = new Error('Azure Read API không trả về Operation-Location để đọc kết quả PDF.');
+    err.statusCode = 502;
+    throw err;
+  }
+
+  let pollData = null;
+  for (let i = 0; i < 18; i += 1) {
+    await new Promise((r) => setTimeout(r, i === 0 ? 500 : 750));
+    const pollRes = await fetch(operationLocation, {
+      method: 'GET',
+      headers: { 'Ocp-Apim-Subscription-Key': key },
+      signal: AbortSignal.timeout(10000),
+    });
+    pollData = await pollRes.json().catch(() => ({}));
+    if (pollData?.status === 'succeeded') break;
+    if (pollData?.status === 'failed') {
+      const err = new Error('Azure AI Vision không thể đọc nội dung tệp PDF này.');
+      err.statusCode = 502;
+      throw err;
+    }
+  }
+
+  if (!pollData || pollData.status !== 'succeeded') {
+    const err = new Error('Hết thời gian chờ Azure AI Vision đọc tệp PDF. Vui lòng thử lại hoặc dùng tệp nhẹ hơn.');
+    err.statusCode = 504;
+    throw err;
+  }
+
+  const readResults = pollData?.analyzeResult?.readResults || [];
+  const lines = [];
+  const wordConfs = [];
+  for (const page of readResults) {
+    for (const line of page.lines || []) {
+      const text = String(line.text || '').trim();
+      if (text) lines.push(text);
+      for (const word of line.words || []) {
+        if (typeof word.confidence === 'number') wordConfs.push(word.confidence);
+      }
+    }
+  }
+
+  const avgOcrConfidence = wordConfs.length
+    ? Number((wordConfs.reduce((a, b) => a + b, 0) / wordConfs.length).toFixed(3))
+    : 0;
+
+  return {
+    lines,
+    rawText: lines.join('\n'),
+    avgOcrConfidence,
+    caption: '',
+    captionConfidence: 0,
+    tags: [],
+    pagesCount: readResults.length,
+  };
+}
+
+/**
+ * 1. AI IDP: Trích xuất thông tin chứng từ ePort (B/L, eDO, Booking Note, Tờ khai Hải quan, Cà vẹt, GPLX/CCCD).
+ * Hỗ trợ cả ảnh (JPG/PNG/WEBP) và PDF nhiều trang.
+ */
+async function extractDocument({ imageBase64, fileBase64, docType = 'AUTO' }) {
+  const { buffer, isPdf } = decodeBase64Document(imageBase64 || fileBase64);
+  const analysis = isPdf
+    ? await analyzePdfWithAzureRead(buffer)
+    : await analyzeWithAzureVision(buffer, ['read']);
   const { rawText, lines, avgOcrConfidence } = analysis;
   const upper = rawText.toUpperCase();
   const warnings = [];
@@ -331,7 +428,9 @@ async function extractDocument({ imageBase64, docType = 'AUTO' }) {
   }
 
   return {
-    provider: 'azure-ai-vision-4.0',
+    provider: isPdf ? 'azure-ai-vision-read-pdf-3.2' : 'azure-ai-vision-4.0',
+    sourceFormat: isPdf ? 'pdf' : 'image',
+    pagesCount: analysis.pagesCount || 1,
     docType,
     confidence: avgOcrConfidence,
     fieldsDetectedCount,
