@@ -90,10 +90,27 @@ function renderSvg(code) {
   ].join('');
 }
 
+function isTurnstileEnabled() {
+  return Boolean((process.env.TURNSTILE_SECRET_KEY || '').trim());
+}
+
+function getTurnstileSiteKey() {
+  return (process.env.TURNSTILE_SITE_KEY || '').trim();
+}
+
 /**
- * Tạo thử thách CAPTCHA mới (dùng 1 lần, hiệu lực 5 phút).
+ * Tạo thử thách CAPTCHA cho màn hình đăng nhập.
+ * - Nếu đã cấu hình TURNSTILE_SECRET_KEY (+ TURNSTILE_SITE_KEY): ưu tiên Cloudflare Turnstile.
+ * - Nếu chưa cấu hình (localhost/offline): tự động trả về SVG CAPTCHA self-hosted.
  */
 function createCaptcha() {
+  if (isTurnstileEnabled() && getTurnstileSiteKey()) {
+    return {
+      provider: 'turnstile',
+      siteKey: getTurnstileSiteKey(),
+    };
+  }
+
   pruneExpiredNonces();
   const code = generateCode();
   const nonce = crypto.randomBytes(12).toString('hex');
@@ -104,10 +121,73 @@ function createCaptcha() {
   const captchaId = Buffer.from(`${payload}.${sig}`, 'utf8').toString('base64url');
 
   return {
+    provider: 'svg',
     captchaId,
     svg: renderSvg(code),
     expiresInSeconds: Math.floor(CAPTCHA_TTL_MS / 1000),
   };
+}
+
+/**
+ * Xác thực token Cloudflare Turnstile phía server qua Siteverify API.
+ */
+async function verifyTurnstileToken(token, remoteIp) {
+  const secret = (process.env.TURNSTILE_SECRET_KEY || '').trim();
+  const cleanToken = String(token || '').trim();
+
+  if (!cleanToken) {
+    const err = new Error('Vui lòng hoàn tất xác minh bảo mật Cloudflare Turnstile.');
+    err.statusCode = 422;
+    err.field = 'captcha';
+    throw err;
+  }
+
+  let res;
+  try {
+    const body = new URLSearchParams({
+      secret,
+      response: cleanToken,
+    });
+    if (remoteIp) {
+      body.set('remoteip', String(remoteIp));
+    }
+    res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (networkErr) {
+    console.error('[Turnstile] Network error calling siteverify:', networkErr.message);
+    const err = new Error('Không thể kết nối máy chủ xác minh bảo mật. Vui lòng thử lại.');
+    err.statusCode = 503;
+    err.field = 'captcha';
+    throw err;
+  }
+
+  const outcome = await res.json().catch(() => null);
+  if (!res.ok || !outcome?.success) {
+    const codes = Array.isArray(outcome?.['error-codes']) ? outcome['error-codes'].join(', ') : 'unknown';
+    console.warn(`[Turnstile] Verification failed (${codes})`);
+    const err = new Error('Xác minh bảo mật không hợp lệ hoặc đã hết hạn. Vui lòng xác minh lại.');
+    err.statusCode = 422;
+    err.field = 'captcha';
+    throw err;
+  }
+
+  return true;
+}
+
+/**
+ * Bộ xác thực thống nhất cho đăng nhập:
+ * - Nếu bật TURNSTILE_SECRET_KEY trên server: bắt buộc xác thực Turnstile token.
+ * - Ngược lại: dùng SVG CAPTCHA self-hosted.
+ */
+async function verifyLoginChallenge({ turnstileToken, captchaId, captchaAnswer, remoteIp }) {
+  if (isTurnstileEnabled()) {
+    return verifyTurnstileToken(turnstileToken, remoteIp);
+  }
+  return verifyCaptcha(captchaId, captchaAnswer);
 }
 
 /**
@@ -191,4 +271,7 @@ function verifyCaptcha(captchaId, rawAnswer) {
 module.exports = {
   createCaptcha,
   verifyCaptcha,
+  verifyTurnstileToken,
+  verifyLoginChallenge,
+  isTurnstileEnabled,
 };
