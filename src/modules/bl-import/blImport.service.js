@@ -125,6 +125,24 @@ async function attachContainers(q, { bookingId, companyId, companyName, actorId,
       { booking: bookingId, cid: decl.container_id, did: decl.declaration_id, no: c.containerNumber, type: c.isoType || '40HC',
         seal: sealVal, vgm: vgmVal, cargoType: decl.cargo_type || 'general' },
     );
+    // Nếu container này được gắn cho một vận đơn xuất mới (chưa vào cổng), đặt lại trạng thái ban đầu trên bảng containers
+    // để tránh mang dữ liệu seal/khối lượng/trạng thái in_yard cũ của chuyến trước.
+    await q(
+      `UPDATE containers
+          SET status = 'expected'::container_status,
+              seal_no = NULL,
+              gross_weight_kg = NULL,
+              arrived_at = NULL,
+              left_at = NULL,
+              updated_at = now()
+        WHERE id = :cid RETURNING id`,
+      { cid: decl.container_id },
+    );
+    await q(
+      `UPDATE container_positions SET is_current = false, removed_at = now()
+        WHERE container_id = :cid AND is_current = true RETURNING id`,
+      { cid: decl.container_id },
+    );
     added.push(row.id);
   }
   const [count] = await q(

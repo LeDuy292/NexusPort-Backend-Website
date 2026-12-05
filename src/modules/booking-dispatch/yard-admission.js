@@ -69,14 +69,15 @@ async function assignDestination(bookingId, transaction) {
       WHERE is_active AND code IN ('GATE-02','GATE-03') ORDER BY (code='GATE-02') DESC LIMIT 1)
     UNION SELECT a.src FROM to_exit r JOIN arcs a ON a.dst=r.id
   )
-    SELECT n->>'location' AS location FROM nodes JOIN from_gate USING(id) JOIN to_exit USING(id)
-    WHERE n->>'location' IN (:locations) AND NOT (n ? 'slotId') AND NOT (n ? 'gateCode')
+    SELECT COALESCE(NULLIF(n->>'location', ''), n->>'id') AS location FROM nodes JOIN from_gate USING(id) JOIN to_exit USING(id)
+    WHERE (n->>'location' IN (:locations) OR n->>'label' ILIKE '%giao nhận%') AND NOT (n ? 'slotId') AND NOT (n ? 'gateCode')
     AND EXISTS(SELECT 1 FROM booking_containers WHERE booking_id=:bookingId)
-    ORDER BY (SELECT count(DISTINCT ri.booking_id) FROM driver_route_instructions ri JOIN bookings b ON b.id=ri.booking_id
-      WHERE ri.map_data->>'source'='demo_admission' AND ri.map_data->>'handoverLocation'=n->>'location'
+    ORDER BY (n->>'location' IN (:locations)) DESC,
+      (SELECT count(DISTINCT ri.booking_id) FROM driver_route_instructions ri JOIN bookings b ON b.id=ri.booking_id
+      WHERE ri.map_data->>'source'='demo_admission' AND ri.map_data->>'handoverLocation'=COALESCE(NULLIF(n->>'location', ''), n->>'id')
       AND b.status::text IN ('approved','ready','checked_in','completed')
       AND NOT EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_out' AND g.status='completed')),
-      n->>'location' LIMIT 1`, { locations, bookingId }, transaction);
+      COALESCE(NULLIF(n->>'location', ''), n->>'id') LIMIT 1`, { locations, bookingId }, transaction);
   if (!point) return false;
   await read(`INSERT INTO driver_route_instructions(booking_id,driver_id,route_detail,map_data)
     SELECT b.id,b.driver_id,'Đi tới điểm giao nhận được phân công; xác nhận trên app khi đã đến.',

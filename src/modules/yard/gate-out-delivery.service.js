@@ -65,7 +65,13 @@ async function syncCoreGateOut(containerNo, gateId, userId) {
           { replacements: { id: uuidv4(), bid: gin.booking_id, gate: outGate, driver: gin.driver_id, truck: gin.truck_id, plate: gin.vehicle_plate || null, contNo }, transaction });
         }
       }
-      await sequelize.query(`UPDATE containers SET status = 'gate_out'::container_status, left_at = now(), updated_at = now()
+      await sequelize.query(`UPDATE containers
+        SET status = 'expected'::container_status,
+            seal_no = NULL,
+            gross_weight_kg = NULL,
+            arrived_at = NULL,
+            left_at = now(),
+            updated_at = now()
         WHERE upper(trim(container_no)) = :contNo AND (left_at IS NULL OR left_at < :since)`, { replacements: { contNo, since: gin.checked_at }, transaction });
       await sequelize.query(`UPDATE bookings SET trip_status = 'Completed', updated_at = now()
         WHERE id = :bid AND trip_status IS DISTINCT FROM 'Completed'`, { replacements: { bid: gin.booking_id }, transaction });
@@ -111,6 +117,19 @@ async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null)
       UPDATE yard_tasks
       SET "Status" = 'GatedOut', "IsDeleted" = true
       WHERE UPPER(TRIM("ContainerNo")) = :contNo
+    `, { replacements: { contNo } });
+
+    // 4b. Đặt lại trạng thái container về ban đầu (expected, xóa seal/khối lượng chuyến cũ, giữ left_at làm mốc đã ra cổng)
+    await sequelize.query(`
+      UPDATE containers
+      SET status = 'expected'::container_status,
+          seal_no = NULL,
+          gross_weight_kg = NULL,
+          arrived_at = NULL,
+          left_at = COALESCE(left_at, NOW()),
+          updated_at = NOW()
+      WHERE UPPER(TRIM(container_no)) = :contNo
+        AND status::text IN ('in_yard', 'gate_in', 'reserved', 'moving', 'gate_out', 'discharged')
     `, { replacements: { contNo } });
 
     // 5. Cập nhật ô bãi yard_slots -> empty
