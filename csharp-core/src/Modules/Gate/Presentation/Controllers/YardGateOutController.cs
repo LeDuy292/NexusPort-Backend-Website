@@ -94,9 +94,14 @@ public class YardGateOutController : ControllerBase
             AND NOT EXISTS(SELECT 1 FROM container_positions p WHERE p.slot_id=s.id AND p.is_current)
             AND NOT EXISTS(SELECT 1 FROM yard_slot_reservations r WHERE r.slot_id=s.id AND r.reserved_to IS NULL)", cancellationToken);
 
-        // Update container status to gate_out
+        // Reset container back to initial state for future cycles while recording left_at timestamp
         await _context.Database.ExecuteSqlInterpolatedAsync($@"UPDATE containers c
-          SET status = 'gate_out'::container_status, left_at = now(), updated_at = now()
+          SET status = 'expected'::container_status,
+              seal_no = NULL,
+              gross_weight_kg = NULL,
+              arrived_at = NULL,
+              left_at = now(),
+              updated_at = now()
           FROM booking_containers bc
           WHERE c.id = bc.container_id AND bc.booking_id = {request.BookingId}
             AND yard_booking_direction(bc.booking_id,bc.container_id)='pickup'", cancellationToken);
