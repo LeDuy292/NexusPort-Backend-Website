@@ -2,11 +2,29 @@
 
 const { validationResult } = require('express-validator');
 const authService = require('./auth.service');
+const captchaService = require('./captcha.service');
 const { User } = require('../../models/User');
 
 /**
+ * GET /api/auth/captcha
+ * Sinh mã CAPTCHA dạng SVG cho form đăng nhập.
+ */
+function getCaptchaController(req, res, next) {
+  try {
+    const challenge = captchaService.createCaptcha();
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    return res.status(200).json({
+      success: true,
+      data: challenge,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
  * POST /api/auth/login
- * Đăng nhập bằng username/email + password.
+ * Đăng nhập bằng username/email + password (kèm xác thực CAPTCHA khi bật/từ Web).
  */
 async function loginController(req, res, next) {
   try {
@@ -20,7 +38,17 @@ async function loginController(req, res, next) {
       });
     }
 
-    const { username, password, rememberMe, expectedRole } = req.body;
+    const { username, password, rememberMe, expectedRole, captchaId, captchaAnswer, captchaRequired } = req.body;
+
+    const enforceCaptcha =
+      captchaRequired === true ||
+      captchaId !== undefined ||
+      captchaAnswer !== undefined ||
+      String(process.env.REQUIRE_LOGIN_CAPTCHA || '').toLowerCase() === 'true';
+
+    if (enforceCaptcha) {
+      captchaService.verifyCaptcha(captchaId, captchaAnswer);
+    }
 
     const { token, user } = await authService.login(username, password, !!rememberMe, expectedRole);
 
@@ -38,6 +66,7 @@ async function loginController(req, res, next) {
       return res.status(error.statusCode).json({
         success: false,
         message: error.message,
+        ...(error.field ? { errors: [{ field: error.field, message: error.message }] } : {}),
       });
     }
     next(error);
@@ -218,6 +247,7 @@ async function googleLoginController(req, res, next) {
 }
 
 module.exports = {
+  getCaptchaController,
   loginController,
   googleLoginController,
   logoutController,
