@@ -233,6 +233,7 @@ public sealed partial class ServiceOrderService
         };
 
         await Exec("INSERT INTO eport_service_mail_queue(id,draft_id,kind,recipient,payload) VALUES(@p0,@p1,@p2,@p3,CAST(@p4 AS jsonb)) ON CONFLICT(draft_id,kind) DO NOTHING", ct, Guid.NewGuid(), id, kind, S(recipient, "email"), payload.ToJsonString());
+        ServiceMailWorker.NotifyQueued();
     }
 
     public async Task ResendPaymentReceipt(Guid id, CancellationToken ct)
