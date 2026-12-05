@@ -11,6 +11,7 @@ const {
   emitContainerReadyForGateOut,
   emitContainerGatedOut,
   emitYardFlowStepUpdated,
+  emitTripStatusUpdated,
 } = require('../../config/socket');
 
 function normalizePlate(plate) {
@@ -29,55 +30,111 @@ function formatDate(date) {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Bãi xác nhận xe ra cổng thì lệnh xe (bookings), giao dịch cổng (gate_transactions) và container
- * cũng phải chuyển sang "đã ra cổng". Trước đây chỉ yêu cầu của bãi được đóng nên tài xế vẫn thấy
- * chuyến ở bước giao nhận container, đơn ePort không bao giờ hoàn tất.
- * Chỉ ghi khi container có lượt Gate In hoàn tất chưa có Gate Out sau đó; lỗi không làm hỏng việc đóng lệnh bãi.
+ * Bãi xác nhận hoàn tất giao nhận & cho phép xe di chuyển ra Cổng Ra (GATE-02):
+ *  - KHÔNG tự ghi gate_transactions(gate_out, completed) và KHÔNG đánh dấu Completed ngay tại đây.
+ *  - Chuyển chuyến tài xế (transport_trips) sang 'Container Delivered' để trên App tài xế
+ *    chuyển đúng sang bước "Đến cổng ra / Qua cổng ra (Gate Out)".
+ *  - Chỉ khi xe thực sự quét biển số & qua Cổng Ra (GATE-02) mới ghi gate_out completed và hoàn thành chuyến.
  */
-async function syncCoreGateOut(containerNo, gateId, userId) {
+async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo = null) {
   const contNo = String(containerNo || '').trim().toUpperCase();
   if (!contNo) return;
   try {
+    let updatedTrip = null;
     await sequelize.transaction(async (transaction) => {
       const [gin] = await sequelize.query(`
-        SELECT g.id, g.booking_id, g.driver_id, g.truck_id, g.checked_at, b.vehicle_plate
+        SELECT g.id, g.booking_id, g.driver_id, g.truck_id, g.checked_at, b.vehicle_plate, b.booking_type::text AS booking_type
         FROM gate_transactions g JOIN bookings b ON b.id = g.booking_id
         WHERE upper(g.container_number) = :contNo AND g.gate_type = 'gate_in' AND g.status = 'completed'
         ORDER BY g.checked_at DESC LIMIT 1`, { replacements: { contNo }, type: 'SELECT', transaction });
       if (!gin) return;
-      const [already] = await sequelize.query(`
-        SELECT 1 AS x FROM gate_transactions WHERE booking_id = :bid AND gate_type = 'gate_out' AND status = 'completed'
-          AND checked_at >= :since LIMIT 1`, { replacements: { bid: gin.booking_id, since: gin.checked_at }, type: 'SELECT', transaction });
-      if (!already) {
-        let outGate = UUID_RE.test(String(gateId || '')) ? gateId : null;
-        if (outGate) {
-          const [ok] = await sequelize.query('SELECT 1 AS x FROM gates WHERE id = :id', { replacements: { id: outGate }, type: 'SELECT', transaction });
-          if (!ok) outGate = null;
-        }
-        if (!outGate) {
-          const [g] = await sequelize.query(`SELECT id FROM gates WHERE is_active AND (code = 'GATE-02' OR name ILIKE '%ra%') ORDER BY (code = 'GATE-02') DESC LIMIT 1`, { type: 'SELECT', transaction });
-          outGate = g?.id || null;
-        }
-        if (outGate) {
-          await sequelize.query(`
-            INSERT INTO gate_transactions(id, booking_id, gate_id, driver_id, truck_id, gate_type, status, plate_number_detected, checked_at, completed_at, container_number)
-            VALUES (:id, :bid, :gate, :driver, :truck, 'gate_out', 'completed', :plate, now(), now(), :contNo)`,
-          { replacements: { id: uuidv4(), bid: gin.booking_id, gate: outGate, driver: gin.driver_id, truck: gin.truck_id, plate: gin.vehicle_plate || null, contNo }, transaction });
-        }
+
+      // Xác định mã cổng ra (mặc định GATE-02)
+      let outGateCode = 'GATE-02';
+      if (UUID_RE.test(String(gateId || ''))) {
+        const [g] = await sequelize.query('SELECT code FROM gates WHERE id = :id LIMIT 1', { replacements: { id: gateId }, type: 'SELECT', transaction });
+        if (g?.code) outGateCode = g.code;
+      } else {
+        const [g] = await sequelize.query(`SELECT code FROM gates WHERE is_active AND (code = 'GATE-02' OR name ILIKE '%ra%') ORDER BY (code = 'GATE-02') DESC LIMIT 1`, { type: 'SELECT', transaction });
+        if (g?.code) outGateCode = g.code;
       }
-      await sequelize.query(`UPDATE containers
-        SET status = 'expected'::container_status,
-            seal_no = NULL,
-            gross_weight_kg = NULL,
-            arrived_at = NULL,
-            left_at = now(),
-            updated_at = now()
-        WHERE upper(trim(container_no)) = :contNo AND (left_at IS NULL OR left_at < :since)`, { replacements: { contNo, since: gin.checked_at }, transaction });
-      await sequelize.query(`UPDATE bookings SET trip_status = 'Completed', updated_at = now()
-        WHERE id = :bid AND trip_status IS DISTINCT FROM 'Completed'`, { replacements: { bid: gin.booking_id }, transaction });
+
+      // Đánh dấu booking đã xong giao nhận tại bãi, đang di chuyển ra cổng ra (chưa Completed)
+      await sequelize.query(`
+        UPDATE bookings
+           SET trip_status = 'Container Delivered', updated_at = now()
+         WHERE id = :bid
+           AND trip_status IS DISTINCT FROM 'Completed'
+           AND trip_status IS DISTINCT FROM 'Gate Out Completed'`,
+        { replacements: { bid: gin.booking_id }, transaction }
+      );
+
+      // Đánh dấu hoàn tất yard_tasks cho booking này để Cổng Ra (GATE-02) cho phép đối soát qua cổng
+      await sequelize.query(`
+        UPDATE yard_tasks
+           SET "Status" = 'Completed', "UpdatedAt" = now()
+         WHERE (booking_id = :bid OR UPPER(TRIM("ContainerNo")) = :contNo)
+           AND "IsDeleted" = false
+           AND lower("Status") NOT IN ('completed', 'cancelled', 'canceled')`,
+        { replacements: { bid: gin.booking_id, contNo }, transaction }
+      ).catch(() => {});
+
+      // Chuyển transport_trips sang 'Container Delivered' -> App tài xế hiện bước tiếp theo: "Qua cổng ra (Gate Out)"
+      const [trip] = await sequelize.query(`
+        SELECT id, status, driver_id, trip_code, booking_code, container_no
+          FROM transport_trips
+         WHERE booking_id = :bid
+         ORDER BY created_at DESC LIMIT 1`,
+        { replacements: { bid: gin.booking_id }, type: 'SELECT', transaction }
+      );
+
+      if (trip && !['Container Delivered', 'Gate Out Completed', 'Vehicle Returned', 'Completed', 'Cancelled'].includes(trip.status)) {
+        const prevStatus = trip.status;
+        await sequelize.query(`
+          UPDATE transport_trips
+             SET status = 'Container Delivered',
+                 arrived_at_yard_at = COALESCE(arrived_at_yard_at, now()),
+                 container_delivered_at = COALESCE(container_delivered_at, now()),
+                 gate_out_code = COALESCE(NULLIF(gate_out_code, ''), :outGateCode),
+                 eir_no = COALESCE(NULLIF(:eirNo, ''), eir_no),
+                 updated_at = now()
+           WHERE id = :tid`,
+          { replacements: { tid: trip.id, outGateCode, eirNo: eirReferenceNo || '' }, transaction }
+        );
+
+        await sequelize.query(`
+          INSERT INTO trip_status_history (id, trip_id, from_status, to_status, changed_by, note, created_at)
+          VALUES (:hid, :tid, :fromSt, 'Container Delivered', :uid, :note, now())`,
+          {
+            replacements: {
+              hid: uuidv4(),
+              tid: trip.id,
+              fromSt: prevStatus,
+              uid: UUID_RE.test(String(userId || '')) ? userId : null,
+              note: `Bãi đã xác nhận hoàn tất giao nhận — tài xế di chuyển đến cổng ra (${outGateCode}).`,
+            },
+            transaction,
+          }
+        ).catch(() => {});
+
+        updatedTrip = {
+          id: trip.id,
+          tripCode: trip.trip_code,
+          bookingId: gin.booking_id,
+          bookingCode: trip.booking_code,
+          driverId: trip.driver_id,
+          containerNo: trip.container_no || contNo,
+          status: 'Container Delivered',
+          gateOutCode: outGateCode,
+        };
+      }
     });
+
+    if (updatedTrip && typeof emitTripStatusUpdated === 'function') {
+      emitTripStatusUpdated(updatedTrip, 'Container Delivered');
+    }
   } catch (error) {
-    console.warn('[Confirm Gate Out] đồng bộ lệnh xe thất bại:', error.message);
+    console.warn('[Confirm Gate Out] đồng bộ trạng thái đến cổng ra thất bại:', error.message);
   }
 }
 
@@ -112,24 +169,13 @@ async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null)
       WHERE UPPER(TRIM(container_no)) = :contNo OR UPPER(TRIM(id)) = :contNo
     `, { replacements: { contNo } });
 
-    // 4. Đánh dấu GatedOut trong yard_tasks
+    // 4. Đánh dấu Completed trong yard_tasks (chưa xóa hẳn để Cổng Ra đối soát)
     await sequelize.query(`
       UPDATE yard_tasks
-      SET "Status" = 'GatedOut', "IsDeleted" = true
+      SET "Status" = 'Completed', "UpdatedAt" = NOW()
       WHERE UPPER(TRIM("ContainerNo")) = :contNo
-    `, { replacements: { contNo } });
-
-    // 4b. Đặt lại trạng thái container về ban đầu (expected, xóa seal/khối lượng chuyến cũ, giữ left_at làm mốc đã ra cổng)
-    await sequelize.query(`
-      UPDATE containers
-      SET status = 'expected'::container_status,
-          seal_no = NULL,
-          gross_weight_kg = NULL,
-          arrived_at = NULL,
-          left_at = COALESCE(left_at, NOW()),
-          updated_at = NOW()
-      WHERE UPPER(TRIM(container_no)) = :contNo
-        AND status::text IN ('in_yard', 'gate_in', 'reserved', 'moving', 'gate_out', 'discharged')
+        AND "IsDeleted" = false
+        AND lower("Status") NOT IN ('completed', 'cancelled', 'canceled')
     `, { replacements: { contNo } });
 
     // 5. Cập nhật ô bãi yard_slots -> empty
@@ -822,19 +868,26 @@ class GateOutDeliveryService {
       }
     }
 
-    // 4. CHUYỂN TRẠNG THÁI: CONTAINER -> ĐÃ RA CỔNG, LỆNH -> HOÀN THÀNH
+    // 4. CHUYỂN TRẠNG THÁI BÃI HOÀN TẤT -> TÀI XẾ DI CHUYỂN ĐẾN CỔNG RA (CHƯA HOÀN THÀNH CHUYẾN)
     yardReq.status = 'COMPLETED';
     yardReq.flow_step = 5;
     yardReq.slot_status = 'Available';
     yardReq.released_at = now;
-    yardReq.note = `Xuất cổng thành công qua ${gateName} lúc ${now.toLocaleTimeString('vi-VN')}. Hoàn thành tính lưu bãi (${storageDays} ngày).`;
+    yardReq.note = `Bãi đã xác nhận hoàn tất giao nhận lúc ${now.toLocaleTimeString('vi-VN')}. Xe di chuyển đến ${gateName} để kiểm soát xuất cổng.`;
     await yardReq.save();
 
-    // 4.1. GIẢI PHÓNG TOÀN DIỆN VỊ TRÍ KHỎI SƠ ĐỒ BÃI 2D
-    await releaseYardSlotForGatedOutContainer(yardReq.container_id, yardReq.yard_slot);
+    // 4.1. Nếu là booking chiều nhập (pickup — cont cẩu lên xe mang ra cổng), giải phóng ô bãi trên sơ đồ 2D.
+    //      Nếu là chiều xuất (dropoff — cont vừa hạ xuống bãi, xe rỗng đi ra), giữ nguyên vị trí cont trong bãi.
+    const [bkTypeRow] = await sequelize.query(
+      `SELECT b.booking_type::text AS booking_type FROM bookings b WHERE b.booking_code = :code LIMIT 1`,
+      { replacements: { code: yardReq.booking_code || '' }, type: sequelize.QueryTypes.SELECT }
+    ).catch(() => [null]);
+    if (bkTypeRow?.booking_type !== 'dropoff') {
+      await releaseYardSlotForGatedOutContainer(yardReq.container_id, yardReq.yard_slot);
+    }
 
-    // 4.2. ĐỒNG BỘ LỆNH XE: ghi giao dịch cổng ra, container rời cảng, chuyến xe hoàn thành
-    await syncCoreGateOut(yardReq.container_id, gateId, userId);
+    // 4.2. ĐỒNG BỘ CHUYẾN TÀI XẾ -> 'Container Delivered' (đến cổng ra GATE-02, KHÔNG tự nhảy sang Completed)
+    await syncReadyForGateOut(yardReq.container_id, gateId, userId, eirReferenceNo);
 
     // 5. PHÁT SỰ KIỆN REALTIME: ContainerGatedOut
     const gatedOutPayload = {
@@ -892,7 +945,7 @@ class GateOutDeliveryService {
 
     return {
       success: true,
-      message: `Container ${yardReq.container_id} đã xuất cổng ${gateName} thành công! Lệnh chuyển sang Hoàn Thành và kết thúc tính lưu bãi.`,
+      message: `Đã xác nhận hoàn tất tại bãi cho container ${yardReq.container_id}! Tài xế đã được chuyển sang trạng thái di chuyển đến ${gateName} để qua cổng ra.`,
       data: {
         containerId: yardReq.container_id,
         truckPlate: yardReq.truck_plate,
@@ -998,5 +1051,6 @@ class GateOutDeliveryService {
 }
 
 const service = new GateOutDeliveryService();
-service.syncCoreGateOut = syncCoreGateOut;
+service.syncReadyForGateOut = syncReadyForGateOut;
+service.syncCoreGateOut = syncReadyForGateOut;
 module.exports = service;
