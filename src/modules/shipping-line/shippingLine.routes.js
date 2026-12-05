@@ -58,7 +58,7 @@ router.get('/voyages/:voyageNumber/candidate-bls', asyncHandler(async (req, res)
   res.json({ success: true, data });
 }));
 
-router.post('/voyages', asyncHandler(async (req, res) => {
+router.post('/voyages', authenticate, asyncHandler(async (req, res) => {
   const user = req.user ? req.user.username : 'shipping01';
   const data = await shippingLineService.createVoyage(req.body, user);
   res.status(201).json({ success: true, message: 'Tạo chuyến tàu thành công', data });
