@@ -31,11 +31,13 @@ const warmDatabase = async (): Promise<void> => {
     }
   } finally { databaseWarmupRunning = false; }
 };
-pool.on('remove', () => {
-  if (!stopping && !databaseWarmupRunning && !databaseWarmupTimer && pool.totalCount === 0) {
-    databaseWarmupTimer = setTimeout(() => { databaseWarmupTimer = undefined; void warmDatabase(); }, 1000);
-  }
-});
+if (process.env.ENABLE_DB_KEEPALIVE === 'true') {
+  pool.on('remove', () => {
+    if (!stopping && !databaseWarmupRunning && !databaseWarmupTimer && pool.totalCount === 0) {
+      databaseWarmupTimer = setTimeout(() => { databaseWarmupTimer = undefined; void warmDatabase(); }, 1000);
+    }
+  });
+}
 void warmDatabase();
 
 const scheduleRealtime = (delay: number) => {
