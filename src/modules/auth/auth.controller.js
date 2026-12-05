@@ -3,7 +3,16 @@
 const { validationResult } = require('express-validator');
 const authService = require('./auth.service');
 const captchaService = require('./captcha.service');
+const loginGuard = require('./login-guard.service');
 const { User } = require('../../models/User');
+
+function getClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || '';
+}
 
 /**
  * GET /api/auth/captcha
@@ -38,19 +47,58 @@ async function loginController(req, res, next) {
       });
     }
 
-    const { username, password, rememberMe, expectedRole, captchaId, captchaAnswer, captchaRequired } = req.body;
+    const {
+      username,
+      password,
+      rememberMe,
+      expectedRole,
+      captchaId,
+      captchaAnswer,
+      turnstileToken,
+      captchaRequired,
+    } = req.body;
 
+    const clientIp = getClientIp(req);
+
+    // 1. Chống brute-force: chặn sớm nếu tài khoản/IP đang bị tạm khóa
+    loginGuard.assertNotLocked(username, clientIp);
+
+    // 2. Xác thực Cloudflare Turnstile (ưu tiên khi có TURNSTILE_SECRET_KEY) hoặc SVG CAPTCHA
     const enforceCaptcha =
       captchaRequired === true ||
+      turnstileToken !== undefined ||
       captchaId !== undefined ||
       captchaAnswer !== undefined ||
       String(process.env.REQUIRE_LOGIN_CAPTCHA || '').toLowerCase() === 'true';
 
     if (enforceCaptcha) {
-      captchaService.verifyCaptcha(captchaId, captchaAnswer);
+      await captchaService.verifyLoginChallenge({
+        turnstileToken,
+        captchaId,
+        captchaAnswer,
+        remoteIp: clientIp,
+      });
     }
 
-    const { token, user } = await authService.login(username, password, !!rememberMe, expectedRole);
+    let loginResult;
+    try {
+      loginResult = await authService.login(username, password, !!rememberMe, expectedRole);
+    } catch (authErr) {
+      // Chỉ tính lần sai khi sai thông tin đăng nhập (401)
+      if (authErr && authErr.statusCode === 401) {
+        const status = loginGuard.recordFailedAttempt(username, clientIp);
+        if (status.locked) {
+          authErr.statusCode = 429;
+          authErr.message = `Bạn đã nhập sai mật khẩu quá ${loginGuard.MAX_FAILED_ATTEMPTS} lần. Tài khoản tạm khóa ${status.lockoutMinutes} phút.`;
+        } else if (status.remainingAttempts <= 2) {
+          authErr.message = `${authErr.message} (Còn ${status.remainingAttempts} lần thử trước khi tạm khóa ${status.lockoutMinutes} phút).`;
+        }
+      }
+      throw authErr;
+    }
+
+    loginGuard.clearFailedAttempts(username, clientIp);
+    const { token, user } = loginResult;
 
     return res.status(200).json({
       success: true,
