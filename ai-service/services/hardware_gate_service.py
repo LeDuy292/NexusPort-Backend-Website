@@ -163,12 +163,25 @@ class HardwareGateService:
         logger.info("Khởi động HardwareGateService (ESP32 + AI; camera chờ kích hoạt)...")
         logger.info("=" * 60)
 
-        # 1. Khởi tạo AI Pipeline
-        try:
-            self.pipeline = SmartPortGatePipeline()
-            logger.info("[HardwareGateService] Pipeline YOLO + OCR đã sẵn sàng.")
-        except Exception as e:
-            logger.error("[HardwareGateService] Không thể khởi tạo Pipeline: %s", e)
+        # 1. Khởi tạo AI Pipeline (chỉ khởi tạo 1 lần duy nhất để tiết kiệm RAM)
+        if self.pipeline is None:
+            try:
+                self.pipeline = SmartPortGatePipeline()
+                logger.info("[HardwareGateService] Pipeline YOLO + OCR đã sẵn sàng.")
+            except Exception as e:
+                logger.error("[HardwareGateService] Không thể khởi tạo Pipeline: %s", e)
+
+        # Trên môi trường Cloud (Railway) không có mạch ESP32/Camera USB: bỏ qua serial & camera thread
+        disable_hw = (
+            os.getenv("DISABLE_HARDWARE_GATE", "").lower() == "true"
+            or (
+                bool(os.getenv("RAILWAY_ENVIRONMENT"))
+                and os.getenv("ENABLE_HARDWARE_GATE", "").lower() != "true"
+            )
+        )
+        if disable_hw:
+            logger.info("[HardwareGateService] Cloud mode: bỏ qua ESP32 Serial & Camera USB thread để tiết kiệm RAM/CPU.")
+            return
 
         # 2. Khởi động kết nối ESP32
         self.esp32 = ESP32Controller(port=self.port, baud=self.baud)

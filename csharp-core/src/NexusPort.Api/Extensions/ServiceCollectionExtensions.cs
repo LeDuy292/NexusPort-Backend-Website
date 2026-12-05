@@ -216,7 +216,10 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IYardRestackService, YardRestackService>();
         services.AddScoped<IYardDischargeService, YardDischargeService>();
         services.AddScoped<NexusPort.Modules.Yard.Application.Interfaces.IReeferMonitoringService, NexusPort.Modules.Yard.Application.Services.ReeferMonitoringService>();
-        services.AddHostedService<NexusPort.Modules.Yard.Infrastructure.BackgroundServices.ReeferMonitoringSimulatorWorker>();
+        if (string.Equals(Environment.GetEnvironmentVariable("ENABLE_REEFER_SIMULATOR"), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            services.AddHostedService<NexusPort.Modules.Yard.Infrastructure.BackgroundServices.ReeferMonitoringSimulatorWorker>();
+        }
 
         // Yard - Container Preparation Module
         services.AddScoped<NexusPort.Modules.Yard.Preparation.Application.Services.IPreparationPlanner, NexusPort.Modules.Yard.Preparation.Application.Services.PreparationPlanner>();
