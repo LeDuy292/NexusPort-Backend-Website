@@ -192,6 +192,22 @@ public class GateVerificationService : IGateVerificationService
         var failureReason = ruleEvalResult.FailureReason;
         var message = ruleEvalResult.Message;
 
+        // Cổng vào: nếu xe đã qua cổng vào (gate_in completed) và chưa rời cảng (chưa có gate_out completed) thì báo rõ ràng ngay.
+        if (!isGateOut && !string.IsNullOrWhiteSpace(normalizedDetectedPlate))
+        {
+            var alreadyIn = await FindActiveGateInByPlateAsync(normalizedDetectedPlate, cancellationToken);
+            if (alreadyIn != null)
+            {
+                var displayPlate = !string.IsNullOrWhiteSpace(alreadyIn.VehiclePlate)
+                    ? alreadyIn.VehiclePlate
+                    : request.DetectedVehiclePlate.Trim().ToUpper();
+                var enteredVn = alreadyIn.EnteredAt.ToUniversalTime().AddHours(7).ToString("HH:mm dd/MM");
+                status = "FAIL";
+                failureReason = "VEHICLE_ALREADY_IN_GATE";
+                message = $"Xe {displayPlate} đã vào cổng rồi (Booking {alreadyIn.BookingCode}, vào lúc {enteredVn}) và hiện đang ở trong cảng. Không thể quét vào cổng lại.";
+            }
+        }
+
         // Cổng ra: xe phải đã Gate In, chưa Gate Out và đã hoàn thành giao nhận container (bãi đã nhận, tài xế đã xác nhận).
         if (isGateOut && booking != null && string.Equals(status, "PASS", StringComparison.OrdinalIgnoreCase))
         {
@@ -683,6 +699,33 @@ public class GateVerificationService : IGateVerificationService
         if (found != null) return found;
         var all = await set.ToListAsync(cancellationToken);
         return all.FirstOrDefault(v => NormalizePlate(v.PlateNumber) == normalizedPlate);
+    }
+
+    private sealed class ActiveGateInRow
+    {
+        public string BookingCode { get; set; } = string.Empty;
+        public string? VehiclePlate { get; set; }
+        public DateTime EnteredAt { get; set; }
+    }
+
+    private Task<ActiveGateInRow?> FindActiveGateInByPlateAsync(string normalizedPlate, CancellationToken cancellationToken)
+    {
+        return _context.Database.SqlQueryRaw<ActiveGateInRow>(
+            @"SELECT b.booking_code AS ""BookingCode"",
+                     COALESCE(t.plate_number, b.vehicle_plate) AS ""VehiclePlate"",
+                     g.checked_at AS ""EnteredAt""
+              FROM bookings b
+              LEFT JOIN trucks t ON t.id = b.truck_id
+              JOIN gate_transactions g ON g.booking_id = b.id AND g.gate_type = 'gate_in' AND g.status = 'completed'
+              WHERE upper(regexp_replace(COALESCE(t.plate_number, b.vehicle_plate, ''), '[^a-zA-Z0-9]', '', 'g')) = {0}
+                AND NOT EXISTS (
+                  SELECT 1 FROM gate_transactions x
+                  WHERE x.booking_id = b.id AND x.gate_type = 'gate_out' AND x.status = 'completed'
+                    AND x.checked_at >= g.checked_at
+                )
+              ORDER BY g.checked_at DESC
+              LIMIT 1",
+            normalizedPlate).FirstOrDefaultAsync(cancellationToken);
     }
 
     private static string NormalizePlate(string? plate)
