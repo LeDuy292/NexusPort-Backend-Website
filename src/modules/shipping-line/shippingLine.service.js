@@ -314,14 +314,18 @@ class ShippingLineService {
     const dbVoyages = (await repo.sequelize.query('SELECT voyage_number FROM export_voyages', { type: QueryTypes.SELECT })).map((r) => r.voyage_number);
     const taken = [...voyages.map((v) => v.voyageNumber), ...dbVoyages].map((no) => String(no || '').toUpperCase());
     let voyageNumber = payload.voyageNumber ? payload.voyageNumber.trim().toUpperCase() : '';
-    if (!voyageNumber) {
+    if (!voyageNumber || (payload.autoGenerate && taken.includes(voyageNumber))) {
       voyageNumber = buildVoyageNumber({ vesselName: vessel.vesselName, eta: payload.eta, pol: payload.pol, pod: payload.pod, taken });
     }
     if (!/^[A-Z0-9][A-Z0-9-]{2,19}$/.test(voyageNumber)) {
-      throw new Error('Mã chuyến tàu chỉ gồm chữ in hoa, số và dấu gạch ngang (3-20 ký tự)');
+      const err = new Error('Mã chuyến tàu chỉ gồm chữ in hoa, số và dấu gạch ngang (3-20 ký tự)');
+      err.statusCode = 400;
+      throw err;
     }
     if (taken.includes(voyageNumber)) {
-      throw new Error(`Mã chuyến tàu ${voyageNumber} đã tồn tại trong hệ thống`);
+      const err = new Error(`Mã chuyến tàu ${voyageNumber} đã tồn tại trong hệ thống`);
+      err.statusCode = 409;
+      throw err;
     }
 
     // Mốc thời gian phải do người dùng nhập, đúng thứ tự: VGM ≤ hạ bãi (CY) < ETD, ETA < ETD, hạn chót chưa qua
