@@ -1,4 +1,5 @@
 'use strict';
+const { formatYardPosition, normalizeYardPosition } = require('../../utils/yard-position');
 
 /**
  * Chứng từ hàng nhập (đầu nhập): nhận pre-alert, đối chiếu B/L với manifest, gửi Arrival Notice,
@@ -173,8 +174,8 @@ async function edoView(file, row) {
     sequelize.query(`SELECT DISTINCT ON (UPPER("ContainerNo")) UPPER("ContainerNo") AS no, "ToLocation" AS loc FROM yard_tasks WHERE "IsDeleted" = false AND UPPER("ContainerNo") IN (:nos) AND "ToLocation" IS NOT NULL ORDER BY UPPER("ContainerNo"), "CreatedAt" DESC`, { replacements: { nos }, type: QueryTypes.SELECT }).catch(() => []),
   ]) : [[], []];
   const slotOf = new Map();
-  tasks.forEach((t) => slotOf.set(t.no, t.loc));
-  res.forEach((r) => slotOf.set(r.no, `${String(r.block).toUpperCase()}-${String(r.bay).padStart(2, '0')}-${String(r.row).padStart(2, '0')}-${r.tier}`));
+  tasks.forEach((t) => slotOf.set(t.no, normalizeYardPosition(t.loc)));
+  res.forEach((r) => slotOf.set(r.no, formatYardPosition(String(r.block).toUpperCase(), r.bay, r.row, r.tier)));
   const freeTime = row.notice?.freeTime || {};
   let taxCode = edo.consigneeTaxCode;
   if (!taxCode && row.consignee_company_id) {

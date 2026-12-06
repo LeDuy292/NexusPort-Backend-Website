@@ -20,10 +20,11 @@
 const { QueryTypes } = require('sequelize');
 const { sequelize } = require('../../config/database');
 const incidents = require('./yard-incidents');
+const { formatYardPosition } = require('../../utils/yard-position');
 const { getIO } = require('../../config/socket');
 
 const key = (block, bay, row, tier) => `${String(block).toUpperCase()}:${Number(bay)}:${Number(row)}:${Number(tier)}`;
-const fmtPos = (block, bay, row, tier) => `${block}-${String(bay).padStart(2, '0')}-${String(row).padStart(2, '0')}-${tier}`;
+const fmtPos = (block, bay, row, tier) => formatYardPosition(block, bay, row, tier);
 
 function parsePos(text) {
   const parts = String(text || '').trim().toUpperCase().split(/[-.]/);

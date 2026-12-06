@@ -6,6 +6,7 @@ import {
 } from "../../../shared/yard/tien-sa-map";
 import { createHash } from "crypto";
 import tienSaPlan from "../../../shared/yard/tien-sa-plan.json";
+import { normalizeYardPosition } from "../../../shared/yard/yard-position";
 import {
   RouteNode,
   RouteTarget,
@@ -51,6 +52,7 @@ export class SmartRouteService {
     row: DriverRouteRow,
     target: RouteTarget | null,
     currentNodeId?: string,
+    exited = false,
   ): Promise<SmartRoute> {
     const result: SmartRoute = {
       map: null,
@@ -137,13 +139,14 @@ export class SmartRouteService {
     result.mapVersion = map.version;
     const unique = (nodes: RouteNode[]) =>
       nodes.length === 1 ? nodes[0] : null;
+    const originGate = exited && target?.source === "gate" ? target.location : row.gateCode;
     result.origin = currentNodeId
       ? (map.nodes.find((node) => node.id === currentNodeId) ?? null)
-      : unique(map.nodes.filter((node) => node.gateCode === row.gateCode));
+      : unique(map.nodes.filter((node) => node.gateCode === originGate));
     if (!target) return finish("YARD_LOCATION_NOT_ASSIGNED");
     if (
       target.type === "area" &&
-      /^(.*)-([0-9]+)-([0-9]+)-([0-9]+)$/.test(target.location)
+      /^[A-Z][A-Z0-9]*[.-]\d+[.-]\d+[.-]\d+$/i.test(target.location)
     )
       return finish("YARD_LOCATION_INVALID");
     if (target.source !== "gate" && row.slotStatus === "maintenance")
@@ -152,6 +155,7 @@ export class SmartRouteService {
       return finish(
         currentNodeId ? "CURRENT_POSITION_NOT_MAPPED" : "ORIGIN_NOT_MAPPED",
       );
+    const targetLocation = normalizeYardPosition(target.location);
     result.destinationNode =
       (simple && target.source !== "gate"
         ? tienSaDestination(target, map)
@@ -162,7 +166,7 @@ export class SmartRouteService {
       (target.slotId
         ? unique(map.nodes.filter((node) => node.slotId === target.slotId))
         : null) ??
-      unique(map.nodes.filter((node) => node.location === target.location)) ??
+      unique(map.nodes.filter((node) => node.location && normalizeYardPosition(node.location) === targetLocation)) ??
       (target.type === "area"
         ? unique(
             map.nodes.filter(
@@ -259,7 +263,7 @@ export class SmartRouteService {
               : `Đi ${edge.distanceMeters} m đến ${path.waypoints[index + 1].label}.`),
         )),
       target.type === "slot"
-        ? `Đến Block ${target.block}, Bay ${target.bay}, Row ${target.row}. Dừng theo hướng dẫn Yard để xử lý container tại Tier ${target.tier}.`
+        ? `Đến vị trí ${targetLocation}.`
         : `Dừng tại khu vực được phân công: ${target.location}.`,
     ];
     return finish();

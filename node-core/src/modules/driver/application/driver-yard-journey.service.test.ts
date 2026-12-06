@@ -90,7 +90,7 @@ const row: DriverRouteRow = {
   gateInAt: "2026-10-17T10:00:00Z",
 };
 const navigation = new SmartRouteService({ load: async () => ({ map }) });
-const serviceFor = (value: DriverRouteRow) => {
+const serviceFor = (value: DriverRouteRow, routeService = navigation) => {
   const repository = {
     findForDriverAndContainer: jest.fn().mockResolvedValue(value),
     arrive: jest.fn(),
@@ -98,7 +98,7 @@ const serviceFor = (value: DriverRouteRow) => {
   } as unknown as DriverRouteRepository;
   return {
     repository,
-    service: new DriverRouteService(repository, navigation),
+    service: new DriverRouteService(repository, routeService),
   };
 };
 
@@ -156,6 +156,16 @@ describe("Gate In to yard handover to physical Gate Out", () => {
       ).journey?.canConfirmContainer,
     ).toBe(true);
   });
+  it("returns the same vehicle deadline in the journey and preserves a waived fee", async () => {
+    const vehicleDwell = { deadlineAt: "2026-10-17T11:40:00Z", exitedAt: null, feeVnd: null };
+    const active = await serviceFor({ ...row, vehicleDwell }).service.get("driver", row.containerId);
+    expect(active.journey?.vehicleDwell).toEqual(vehicleDwell);
+
+    const gateOutAt = "2026-10-17T12:05:00Z";
+    const reviewed = { ...vehicleDwell, exitedAt: gateOutAt, feeVnd: 0 };
+    const closed = await serviceFor({ ...row, gateOutAt, vehicleDwell: reviewed }).service.get("driver", row.containerId);
+    expect(closed.journey?.vehicleDwell).toEqual(reviewed);
+  });
   it("a changed destination resets arrival and reroutes from the last reported position", async () => {
     const changed = {
       ...row,
@@ -178,6 +188,23 @@ describe("Gate In to yard handover to physical Gate Out", () => {
       "service2",
     ]);
   });
+  it("preserves a reported arrival when the same slot adopts the dotted address", async () => {
+    const arrivedAt = "2026-10-17T10:10:00Z";
+    const route = await serviceFor({
+      ...row,
+      slotId: "slot",
+      blockCode: "A01",
+      bay: 2,
+      row: 1,
+      tier: 1,
+      targetLocation: "A01.02.01.1",
+      destinationKey: `${row.operationId}|A01-2-01-1`,
+      arrivedAt,
+    }).service.get("driver", row.containerId);
+
+    expect(route.target?.location).toBe("A01.02.01.1");
+    expect(route.journey).toMatchObject({ arrivedAt, phase: "at_yard" });
+  });
   it("after all container confirmations routes to exit; exit status comes only from the gate record", async () => {
     const confirmed = {
       ...row,
@@ -195,14 +222,15 @@ describe("Gate In to yard handover to physical Gate Out", () => {
       "out",
     ]);
     expect(route.target).toMatchObject({ location: "GATE-03", source: "gate" });
-    expect(
-      (
-        await serviceFor({
-          ...confirmed,
-          gateOutAt: "2026-10-17T10:20:00Z",
-        }).service.get("driver", row.containerId)
-      ).journey?.phase,
-    ).toBe("exited");
+    const load = jest.fn(async () => ({ map }));
+    const exited = await serviceFor({
+      ...confirmed,
+      gateOutAt: "2026-10-17T10:20:00Z",
+    }, new SmartRouteService({ load })).service.get("driver", row.containerId);
+    expect(exited.journey?.phase).toBe("exited");
+    expect(exited.navigation?.origin?.gateCode).toBe("GATE-03");
+    expect(exited.navigation?.segments).toEqual([]);
+    expect(load).toHaveBeenCalledTimes(1);
   });
   it("does not direct a truck to the exit while another container is unconfirmed", async () => {
     const route = await serviceFor({
