@@ -245,7 +245,7 @@ async function refreshFromGateway(row) {
 }
 
 /** Tạo (hoặc dùng lại) link thanh toán payOS cho khoản phí. */
-async function createPayment(user, id) {
+async function createPayment(user, id, returnUrls = {}) {
   const row = await loadCharge(id);
   await assertAccess(user, row);
   if (row.status === 'PAID') throw fail('Khoản phí này đã được thanh toán.', 409);
@@ -258,7 +258,7 @@ async function createPayment(user, id) {
     if (!['CANCELLED', 'EXPIRED'].includes(String(again.gateway_status || ''))) return view(again);
   }
 
-  const c = payosConfig();
+  const c = { ...payosConfig(), ...returnUrls };
   const orderCode = Number(`${Date.now()}`.slice(-9)) * 10 + Math.floor(Math.random() * 10);
   const amount = transferAmount(row.amount);
   const description = `PHI DAO ${String(row.container_no).slice(-7)}`.slice(0, 25);

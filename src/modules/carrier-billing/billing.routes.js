@@ -9,6 +9,7 @@ router.use(authenticate,authorize('Transport Company','Carrier Staff'));
 router.get('/',handle(async req=>svc.overview(await svc.company(req.user),Number(req.query.page||1))));
 router.get('/receipts/:kind/:id',handle(req=>svc.receipt(req.user,req.params.kind,req.params.id)));
 router.post('/dwell/:id/payment',handle(req=>svc.payment(req.user,req.params.id)));
-router.post('/shifting/:id/payment',handle(req=>require('../yard/yard-shifting-charges').createPayment(req.user,req.params.id)));
+router.post('/dwell/:id/sync',handle(req=>svc.syncPayment(req.user,req.params.id)));
+router.post('/shifting/:id/payment',handle(req=>require('../yard/yard-shifting-charges').createPayment(req.user,req.params.id,svc.paymentReturnUrls('shifting',req.params.id))));
 router.post('/shifting/:id/sync',handle(req=>require('../yard/yard-shifting-charges').syncPayment(req.user,req.params.id)));
 module.exports=router;
