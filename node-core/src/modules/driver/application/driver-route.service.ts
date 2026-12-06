@@ -22,7 +22,7 @@ export interface DriverRoute {
     phase: 'to_yard' | 'at_yard' | 'ready_for_gate_out' | 'exited';
     gateInAt: string | null; arrivedAt: string | null; containerConfirmedAt: string | null;
     gateOutAt: string | null; currentNodeId: string | null; canArrive: boolean;
-    canConfirmContainer: boolean; exitGateCode: string | null;
+    exitGateCode: string | null;
     vehicleDwell?: DriverRouteRow['vehicleDwell'];
   };
   containerId: string;
@@ -111,7 +111,8 @@ export class DriverRouteService {
       block: null, zone: null, bay: null, row: null, tier: null, source: row.destinationSource === 'demo_admission' ? 'demo_admission' : 'operation',
     } : null;
     const arrived = normalizeDestinationKey(row.destinationKey) === routeDestinationKey(row) ? row.arrivedAt ?? null : null;
-    const readyForExit = !!row.containerConfirmedAt && row.bookingStatus === 'completed';
+    // Tài xế không xác nhận tình trạng container: sẵn sàng ra cổng khi đã đến điểm giao nhận và bãi đã hoàn tất mọi thao tác của booking.
+    const readyForExit = !!arrived && !!row.yardCompletedAt && (row.yardOpenTasks ?? 0) === 0 && row.bookingStatus !== 'completed';
     const phase = row.gateOutAt ? 'exited' : readyForExit ? 'ready_for_gate_out' : arrived ? 'at_yard' : 'to_yard';
     const position = currentNodeId ?? row.currentNodeId ?? undefined;
     if (readyForExit || row.gateOutAt) {
@@ -133,7 +134,6 @@ export class DriverRouteService {
       containerConfirmedAt: row.containerConfirmedAt ?? null, gateOutAt: row.gateOutAt ?? null,
       currentNodeId: result.navigation.origin?.id ?? null,
       canArrive: phase === 'to_yard' && result.navigation.status === 'available',
-      canConfirmContainer: phase === 'at_yard' && !!row.yardCompletedAt && !row.containerConfirmedAt,
       exitGateCode: row.exitGateCode ?? null,
       vehicleDwell: row.vehicleDwell ?? null,
     };
@@ -169,13 +169,5 @@ export class DriverRouteService {
     await this.repository.arrive(driverId, containerId, bookingId, route.navigation.destinationNode.id, routeDestinationKey(row));
     publishProgress(driverId, bookingId, containerId, 'arrived');
     return this.get(driverId, containerId, undefined, bookingId);
-  }
-
-  async confirm(driverId: string, containerId: string, input: unknown): Promise<DriverRoute> {
-    const parsed = z.object({ bookingId: z.string().uuid(), condition: z.enum(['OK', 'DAMAGED', 'ISSUE']).default('OK'), notes: z.string().trim().max(1000).optional() }).strict().safeParse(input);
-    if (!parsed.success) throw new ValidationError('Thông tin xác nhận container không hợp lệ.');
-    await this.repository.confirm(driverId, containerId, parsed.data.bookingId, parsed.data.condition, parsed.data.notes);
-    publishProgress(driverId, parsed.data.bookingId, containerId, 'container-confirmed');
-    return this.get(driverId, containerId, undefined, parsed.data.bookingId);
   }
 }
