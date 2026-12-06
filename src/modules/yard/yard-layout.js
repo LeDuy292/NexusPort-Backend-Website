@@ -166,6 +166,8 @@ async function getLayoutSnapshot() {
       FROM yard_gate_out_requests ygr
       WHERE UPPER(TRIM(ygr.container_id)) = UPPER(TRIM(COALESCE(c.container_no, yt."ContainerNo", pyr.container_no, ysr.container_no)))
         AND (ygr.status = 'COMPLETED' OR ygr.flow_step >= 5)
+        -- Chiều xuất (dropoff): container ở lại bãi, chỉ xe rỗng ra cổng nên ô vẫn có container.
+        AND NOT EXISTS (SELECT 1 FROM bookings bk2 WHERE bk2.booking_code = ygr.booking_code AND bk2.booking_type::text = 'dropoff')
       LIMIT 1
     ) gor ON true
     LEFT JOIN LATERAL (
