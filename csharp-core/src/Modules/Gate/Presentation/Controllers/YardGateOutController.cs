@@ -47,15 +47,16 @@ public class YardGateOutController : ControllerBase
         var validGate = await _context.Database.SqlQueryRaw<Guid>("SELECT id AS \"Value\" FROM gates WHERE id={0} AND is_active", request.GateId).ToListAsync(cancellationToken);
         if (validGate.Count != 1) throw new ValidationException("Gate", "Cổng không hợp lệ hoặc đã ngừng hoạt động.");
         var ready = await _context.Database.SqlQueryRaw<int>("""
-            SELECT count(*)::int AS "Value" FROM bookings b WHERE b.id={0} AND b.status::text='completed'
+            SELECT count(*)::int AS "Value" FROM bookings b WHERE b.id={0} AND b.status::text IN ('checked_in','completed')
               AND EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed')
               AND EXISTS(SELECT 1 FROM booking_containers bc WHERE bc.booking_id=b.id)
-              AND NOT EXISTS(SELECT 1 FROM booking_containers bc LEFT JOIN container_confirmation_audits a
-                ON a.booking_id=bc.booking_id AND a.container_id=bc.container_id
+              AND NOT EXISTS(SELECT 1 FROM booking_containers bc
                 LEFT JOIN container_visits v ON v.id=bc.container_visit_id
-                WHERE bc.booking_id=b.id AND (a.id IS NULL OR (yard_booking_direction(b.id,bc.container_id)='pickup' AND v.visit_status IS DISTINCT FROM 'active')))
+                WHERE bc.booking_id=b.id AND yard_booking_direction(b.id,bc.container_id)='pickup' AND v.visit_status IS DISTINCT FROM 'active')
+              AND NOT EXISTS(SELECT 1 FROM yard_tasks y WHERE y.booking_id=b.id AND y."IsDeleted"=false
+                AND lower(y."Status") NOT IN ('completed','cancelled','canceled'))
             """,request.BookingId).SingleAsync(cancellationToken);
-        if (ready != 1) throw new ValidationException("Booking", "Cần hoàn tất và xác nhận đủ container giao/nhận trước khi ra cổng.");
+        if (ready != 1) throw new ValidationException("Booking", "Cần hoàn tất giao/nhận container tại bãi trước khi ra cổng.");
 
         var id = Guid.NewGuid();
         var opId = gateOutOp?.Id;
@@ -67,6 +68,15 @@ public class YardGateOutController : ControllerBase
           SELECT {id}, id, {request.GateId}, driver_id, truck_id, {_user.UserId}, 'gate_out', 'completed', vehicle_plate, 
                  now(), now(), {opId}, {contNo} 
           FROM bookings WHERE id={request.BookingId}", cancellationToken);
+
+        // Xe ra cổng thì booking tự hoàn tất: ghi nhận container đã giao nhận (trước đây do tài xế xác nhận trên app)
+        await _context.Database.ExecuteSqlInterpolatedAsync($@"INSERT INTO container_confirmation_audits(
+            id, booking_id, container_id, driver_id, condition, notes, container_status_after, confirmed_at, created_at)
+          SELECT gen_random_uuid(), bc.booking_id, bc.container_id, b.driver_id, 'OK', 'Tự động xác nhận khi xe ra cổng',
+                 CASE WHEN b.booking_type::text='dropoff' THEN 'in_yard' ELSE 'moving' END, now(), now()
+          FROM booking_containers bc JOIN bookings b ON b.id=bc.booking_id
+          WHERE bc.booking_id={request.BookingId} AND b.driver_id IS NOT NULL
+          ON CONFLICT(booking_id, container_id) DO NOTHING", cancellationToken);
 
         // Update booking operation and trip status
         if (gateOutOp != null)
