@@ -2,7 +2,7 @@
 
 jest.mock('../src/config/database', () => ({ sequelize: { query: jest.fn(), transaction: jest.fn() } }));
 jest.mock('../src/modules/booking-dispatch/yard-admission', () => ({
-  lock: jest.fn(), requireSpace: jest.fn(), assignDestination: jest.fn(),
+  lock: jest.fn(), requireSpace: jest.fn(), assignDestination: jest.fn(), automaticEnabled: jest.fn(),
 }));
 
 const { sequelize } = require('../src/config/database');
@@ -17,6 +17,16 @@ beforeEach(() => {
   jest.resetAllMocks();
   sequelize.transaction.mockImplementation(async (_options, run) => run(transaction));
   yard.assignDestination.mockResolvedValue(true);
+  yard.automaticEnabled.mockResolvedValue(true);
+});
+
+test('pausing automatic admission blocks new permits but accepts a previously issued order', async () => {
+  yard.automaticEnabled.mockResolvedValue(false);
+  bookingAtGate(booking);
+  await expect(authorizeEntry('officer', scan)).rejects.toThrow('Tạm dừng cấp lệnh tự động');
+  expect(yard.assignDestination).not.toHaveBeenCalled();
+  bookingAtGate({ ...booking, order_id: 'existing-order' });
+  await expect(authorizeEntry('officer', scan)).resolves.toMatchObject({ orderId: 'existing-order' });
 });
 
 function bookingAtGate(candidate) {
