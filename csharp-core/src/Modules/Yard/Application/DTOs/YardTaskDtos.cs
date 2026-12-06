@@ -48,9 +48,9 @@ public class CreateRelocationTaskDto
     public string ContainerNo { get; set; } = string.Empty;
     public string? ContainerType { get; set; } = "40FT HC";
     public string? SourceBlockCode { get; set; }
-    public string? FromLocation { get; set; } // e.g. "A01-03-02-1"
+    public string? FromLocation { get; set; } // e.g. "A01.03.02.1"
     public string TargetBlockCode { get; set; } = string.Empty;
-    public string ToLocation { get; set; } = string.Empty; // e.g. "B02-04-01-2"
+    public string ToLocation { get; set; } = string.Empty; // e.g. "B02.04.01.2"
     public string ShiftingReason { get; set; } = "Tái cơ cấu xếp bãi"; // Tái cơ cấu xếp bãi, Chuẩn bị xuất cổng khẩn, Đảo tầng cẩu bãi, Theo yêu cầu khách hàng
     public string Priority { get; set; } = "Normal"; // Normal, High, Critical
     public Guid? EquipmentId { get; set; }
@@ -63,7 +63,7 @@ public class CreateRelocationTaskDto
 
 public class ValidateSlotRequestDto
 {
-    public string TargetLocation { get; set; } = string.Empty; // e.g. "B02-04-01-2" or "B-02-08-3"
+    public string TargetLocation { get; set; } = string.Empty; // e.g. "B02.04.01.2" or "B-02-08-3"
     public string? ContainerNo { get; set; }
     public string? ContainerType { get; set; }
 }

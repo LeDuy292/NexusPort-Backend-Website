@@ -6,8 +6,10 @@ jest.mock('../src/config/socket', () => ({
   getIO: jest.fn(), emitToDispatchers: jest.fn(), emitToDriver: jest.fn(),
 }));
 jest.mock('../src/modules/booking-dispatch/yard-admission', () => ({ runAutoAdmission: jest.fn() }));
+jest.mock('../src/modules/gate-iot/gate-entry-admission', () => ({ settleOpenedGates: jest.fn() }));
 const { sequelize } = require('../src/config/database');
 const { getIO, emitToDispatchers, emitToDriver } = require('../src/config/socket');
+const { settleOpenedGates } = require('../src/modules/gate-iot/gate-entry-admission');
 const { pumpDispatchEvents, startDispatchRealtime } = require('../src/modules/booking-dispatch/dispatch.realtime');
 const transaction = { id: 'worker-transaction' };
 
@@ -26,6 +28,7 @@ test('idle worker does not open transactions or log polling SQL', async () => {
   expect(sequelize.transaction).not.toHaveBeenCalled();
   for (const [, options] of sequelize.query.mock.calls) expect(options.logging).toBe(false);
   expect(emitToDispatchers).not.toHaveBeenCalled();
+  expect(settleOpenedGates).toHaveBeenCalledTimes(1);
 });
 
 test('pending events are locked, sent to the assigned login and marked published without SQL spam', async () => {
