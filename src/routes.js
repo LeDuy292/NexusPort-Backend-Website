@@ -18,6 +18,7 @@ const blImportRoutes = require('./modules/bl-import/blImport.routes');
 const cargoNotificationRoutes = require('./modules/cargo-notifications/cargoNotification.routes');
 const aiVisionRoutes = require('./modules/ai-vision/aiVision.routes');
 const damageInspectionRoutes = require('./modules/damage-inspection/damageInspection.routes');
+const eportDocCheckRoutes = require('./modules/eport-doc-check/docCheck.routes');
 const { nodeEnv } = require('./config/env');
 const { formatYardPosition } = require('./utils/yard-position');
 
@@ -401,6 +402,7 @@ const mountedRouters = [
   { prefix: '/api/ai', tag: 'Enterprise AI Vision', secured: true, router: aiVisionRoutes },
   { prefix: '/ai', tag: 'Enterprise AI Vision Direct', secured: true, router: aiVisionRoutes },
   { prefix: '/api', tag: 'Gate Damage Inspection', secured: true, router: damageInspectionRoutes },
+  { prefix: '/api', tag: 'ePort AI Document Check', secured: true, router: eportDocCheckRoutes },
   { prefix: '/api', tag: 'Transport Trips', secured: true, router: tripsRoutes },
   { prefix: '/api', tag: 'RBAC Demo', secured: true, router: protectedRoutes },
 ];
