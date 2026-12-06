@@ -104,6 +104,12 @@ Times use local UI time and UTC API values; booking creation remains Pending.
 
 ## Migration and deployment
 
+Apply `20261206_085_complete_trip_on_gate_out.sql` with the trip UI/API update.
+Completed physical Gate Out passages now complete the port trip and record the
+completion time at exit. Legacy `Gate Out Completed` / `Vehicle Returned` trips
+are closed with an additional audit entry; previous history remains intact.
+There is no vehicle-return endpoint or driver confirmation after leaving port.
+
 Apply `20261109_034_shipping_line_directory.sql` before deploying the shipping
 line directory. Administrators maintain full and short names, unique BIC prefixes,
 and links to existing Shipping Line accounts. Export booking still uses account
