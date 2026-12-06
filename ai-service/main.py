@@ -137,6 +137,17 @@ class ContainerDamageInspectRequest(BaseModel):
     conf_threshold: Optional[float] = 0.25
 
 
+class InternalFaceImage(BaseModel):
+    face: str = "LEFT"
+    imageUrl: str
+
+
+class InternalDamageDetectRequest(BaseModel):
+    gateTransactionId: Optional[str] = None
+    images: list[InternalFaceImage] = []
+    conf_threshold: Optional[float] = 0.25
+
+
 @app.get("/health")
 def health_check():
     """
@@ -492,3 +503,92 @@ def inspect_container_damage(request: ContainerDamageInspectRequest):
     except Exception as exc:
         logging.exception("[inspect_container_damage] failed")
         raise HTTPException(status_code=500, detail=f"Lỗi phân tích ảnh hư hại: {exc}")
+
+
+@app.post("/internal/ai/damage-detect")
+def internal_damage_detect(request: InternalDamageDetectRequest):
+    """
+    Interface chuẩn nội bộ (Mục 7) cho chức năng AI kiểm tra hư hỏng container khi quét tại cổng.
+    Chạy hoàn toàn trên model YOLOv8n ONNX nội bộ (không gọi API AI bên ngoài),
+    kèm kiểm tra chất lượng ảnh (BLUR / LOW_LIGHT) bằng OpenCV.
+    """
+    import cv2
+    import numpy as np
+
+    yolo_to_domain = {
+        "DAMAGE - DEFRAME": ("BENT", "CORNER_POST", 60.0),
+        "DAMAGE - HOLE": ("HOLE", "SIDE_PANEL", None),
+        "DAMAGE - MAJOR DENT": ("DENT", "SIDE_PANEL", 65.0),
+        "DAMAGE - MINOR DENT": ("DENT", "SIDE_PANEL", 25.0),
+        "DAMAGE - RUST": ("CORROSION", "SIDE_PANEL", None),
+    }
+
+    conf = max(0.1, min(0.95, float(request.conf_threshold or 0.25)))
+    image_results = []
+    all_findings = []
+
+    for item in request.images:
+        face = (item.face or "LEFT").upper()
+        img_str = item.imageUrl or ""
+        try:
+            raw_b64 = img_str.split(",", 1)[1] if "," in img_str else img_str
+            img_bytes = base64.b64decode(raw_b64)
+            np_arr = np.frombuffer(img_bytes, dtype=np.uint8)
+            bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+            if bgr is None:
+                image_results.append({"face": face, "qualityOk": False, "qualityIssue": "MISSING_FACE"})
+                continue
+
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            brightness = float(np.mean(gray))
+
+            quality_ok = True
+            quality_issue = None
+            if brightness < 25.0:
+                quality_ok = False
+                quality_issue = "LOW_LIGHT"
+            elif lap_var < 25.0:
+                quality_ok = False
+                quality_issue = "BLUR"
+
+            image_results.append({"face": face, "qualityOk": quality_ok, "qualityIssue": quality_issue})
+
+            det_res = damage_detector.detect(bgr, conf_threshold=conf)
+            for d in det_res.get("detections", []):
+                bbox = d.get("bbox", {})
+                x1 = float(bbox.get("x1", 0.0))
+                y1 = float(bbox.get("y1", 0.0))
+                x2 = float(bbox.get("x2", 0.0))
+                y2 = float(bbox.get("y2", 0.0))
+                w = max(0.0, x2 - x1)
+                h = max(0.0, y2 - y1)
+                area_ratio = round(min(1.0, w * h), 4)
+                dmg_type, comp, depth_mm = yolo_to_domain.get(
+                    d.get("rawClass", ""), ("DENT", "SIDE_PANEL", 25.0)
+                )
+                if face == "DOOR" and comp == "SIDE_PANEL":
+                    comp = "DOOR_PANEL"
+                elif face == "ROOF" and comp == "SIDE_PANEL":
+                    comp = "ROOF_PANEL"
+                elif face == "FRONT" and comp == "SIDE_PANEL":
+                    comp = "FRONT_PANEL"
+
+                all_findings.append({
+                    "face": face,
+                    "damageType": dmg_type,
+                    "component": comp,
+                    "bbox": {"x": round(x1, 4), "y": round(y1, 4), "w": round(w, 4), "h": round(h, 4)},
+                    "estimatedSizeMm": round(max(w, h) * 2400.0, 1),
+                    "estimatedDepthMm": depth_mm,
+                    "areaRatio": area_ratio,
+                    "confidence": float(d.get("confidence", 0.0)),
+                })
+        except Exception:
+            image_results.append({"face": face, "qualityOk": False, "qualityIssue": "MISSING_FACE"})
+
+    return {
+        "modelVersion": "yolov8n-container-damage-v1",
+        "images": image_results,
+        "findings": all_findings,
+    }
