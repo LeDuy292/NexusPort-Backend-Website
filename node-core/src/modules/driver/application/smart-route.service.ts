@@ -1,6 +1,7 @@
 import {
   buildTienSaMap,
   isTienSaBlock,
+  isTienSaHandover,
   tienSaDestination,
   returnsToMainRoad,
 } from "../../../shared/yard/tien-sa-map";
@@ -99,7 +100,8 @@ export class SmartRouteService {
           ? row.blockCode
           : row.targetLocation
         : target?.block || target?.location;
-    const simple = row.gateCode === "GATE-01" && isTienSaBlock(assignedBlock);
+    const simple = row.gateCode === "GATE-01" &&
+      (isTienSaBlock(assignedBlock) || isTienSaHandover(assignedBlock));
     if (
       simple &&
       snapshot.errorCode &&
@@ -123,16 +125,18 @@ export class SmartRouteService {
       if (
         !same &&
         (snapshot.map.nodes.some((n) => n.restricted) ||
-          snapshot.map.edges.some((e) => e.restricted))
+          snapshot.map.edges.some((e) => e.restricted || e.congestion > 0))
       )
         return finish("NO_SAFE_ROUTE");
       if (same) {
         for (const node of map.nodes)
           node.restricted = !!snapshot.map.nodes.find((n) => n.id === node.id)
             ?.restricted;
-        for (const edge of map.edges)
-          edge.restricted = !!snapshot.map.edges.find((e) => e.id === edge.id)
-            ?.restricted;
+        for (const edge of map.edges) {
+          const condition = snapshot.map.edges.find((e) => e.id === edge.id);
+          edge.restricted = !!condition?.restricted;
+          edge.congestion = condition?.congestion ?? 0;
+        }
       }
     }
     result.map = map;
