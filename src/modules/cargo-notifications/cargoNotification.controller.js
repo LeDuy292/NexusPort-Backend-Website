@@ -82,7 +82,7 @@ class CargoNotificationController {
   // PUT /api/cargo-notifications/:id/read
   async markAsRead(req, res, next) {
     try {
-      const result = await cargoNotificationService.markAsRead(req.params.id);
+      const result = await cargoNotificationService.markAsRead(req.params.id, req.user?.id);
       res.json({
         success: true,
         message: 'Đã đánh dấu thông báo là đã đọc.',

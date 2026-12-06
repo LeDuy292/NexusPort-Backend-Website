@@ -94,7 +94,6 @@ const serviceFor = (value: DriverRouteRow, routeService = navigation) => {
   const repository = {
     findForDriverAndContainer: jest.fn().mockResolvedValue(value),
     arrive: jest.fn(),
-    confirm: jest.fn(),
   } as unknown as DriverRouteRepository;
   return {
     repository,
@@ -113,7 +112,6 @@ describe("Gate In to yard handover to physical Gate Out", () => {
     expect(result.journey).toMatchObject({
       phase: "to_yard",
       canArrive: true,
-      canConfirmContainer: false,
     });
   });
   it("arrival is scoped to booking, container, destination and persists the destination node", async () => {
@@ -137,7 +135,7 @@ describe("Gate In to yard handover to physical Gate Out", () => {
       }),
     ).rejects.toMatchObject({ statusCode: 422 });
   });
-  it("waits for actual yard completion before container confirmation", async () => {
+  it("stays at the yard until the yard has finished all its work, then routes to the exit", async () => {
     const atYard = {
       ...row,
       arrivedAt: "2026-10-17T10:10:00Z",
@@ -146,15 +144,16 @@ describe("Gate In to yard handover to physical Gate Out", () => {
     };
     expect(
       (await serviceFor(atYard).service.get("driver", row.containerId)).journey,
-    ).toMatchObject({ phase: "at_yard", canConfirmContainer: false });
+    ).toMatchObject({ phase: "at_yard" });
     expect(
       (
         await serviceFor({
           ...atYard,
           yardCompletedAt: "2026-10-17T10:11:00Z",
+          yardOpenTasks: 0,
         }).service.get("driver", row.containerId)
-      ).journey?.canConfirmContainer,
-    ).toBe(true);
+      ).journey?.phase,
+    ).toBe("ready_for_gate_out");
   });
   it("returns the same vehicle deadline in the journey and preserves a waived fee", async () => {
     const vehicleDwell = { deadlineAt: "2026-10-17T11:40:00Z", exitedAt: null, feeVnd: null };
@@ -181,7 +180,6 @@ describe("Gate In to yard handover to physical Gate Out", () => {
     expect(route.journey).toMatchObject({
       phase: "to_yard",
       arrivedAt: null,
-      canConfirmContainer: false,
     });
     expect(route.navigation?.waypoints.map((n) => n.id)).toEqual([
       "service",
@@ -205,11 +203,13 @@ describe("Gate In to yard handover to physical Gate Out", () => {
     expect(route.target?.location).toBe("A01.02.01.1");
     expect(route.journey).toMatchObject({ arrivedAt, phase: "at_yard" });
   });
-  it("after all container confirmations routes to exit; exit status comes only from the gate record", async () => {
+  it("after the yard completes its work routes to exit; exit status comes only from the gate record", async () => {
     const confirmed = {
       ...row,
-      bookingStatus: "completed",
-      containerConfirmedAt: "2026-10-17T10:12:00Z",
+      arrivedAt: "2026-10-17T10:10:00Z",
+      destinationKey: routeDestinationKey(row),
+      yardCompletedAt: "2026-10-17T10:11:00Z",
+      yardOpenTasks: 0,
       currentNodeId: "service",
     };
     const route = await serviceFor(confirmed).service.get(
@@ -232,31 +232,24 @@ describe("Gate In to yard handover to physical Gate Out", () => {
     expect(exited.navigation?.segments).toEqual([]);
     expect(load).toHaveBeenCalledTimes(1);
   });
-  it("does not direct a truck to the exit while another container is unconfirmed", async () => {
+  it("does not direct a truck to the exit while the yard still has open work for the booking", async () => {
     const route = await serviceFor({
       ...row,
-      containerConfirmedAt: "2026-10-17T10:12:00Z",
+      yardCompletedAt: "2026-10-17T10:11:00Z",
+      yardOpenTasks: 1,
       arrivedAt: "2026-10-17T10:10:00Z",
       destinationKey: routeDestinationKey(row),
     }).service.get("driver", row.containerId);
     expect(route.journey?.phase).toBe("at_yard");
     expect(route.target?.location).toBe("A-S1");
-    expect(route.journey?.canConfirmContainer).toBe(false);
   });
-  it("rejects driver supplied gate mutations and invalid confirmation conditions", async () => {
-    const { service, repository } = serviceFor(row);
+  it("rejects driver supplied gate mutations", async () => {
+    const { service } = serviceFor(row);
     await expect(
       service.arrive("driver", row.containerId, {
         bookingId: row.bookingId,
         action: "gate-out",
       }),
     ).rejects.toMatchObject({ statusCode: 422 });
-    await expect(
-      service.confirm("driver", row.containerId, {
-        bookingId: row.bookingId,
-        condition: "APPROVED",
-      }),
-    ).rejects.toMatchObject({ statusCode: 422 });
-    expect(repository.confirm).not.toHaveBeenCalled();
   });
 });
