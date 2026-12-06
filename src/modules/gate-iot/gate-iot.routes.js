@@ -91,14 +91,12 @@ router.get('/verify-plate', async (req, res) => {
     }
 
     const result = await sequelize.query(
-      // Cổng ra: xe đã Gate In, chưa Gate Out và đã hoàn thành giao nhận container (bãi đã nhận, tài xế đã xác nhận).
+      // Cổng ra: xe đã Gate In, chưa Gate Out và bãi đã hoàn tất mọi thao tác của booking (tài xế không còn phải xác nhận container).
       `SELECT b.id, b.booking_code, b.vehicle_plate, b.status, b.appointment_start, b.appointment_end, b.driver_name, b.gate_type
        FROM bookings b
        WHERE UPPER(REPLACE(REPLACE(REPLACE(b.vehicle_plate, '-', ''), '.', ''), ' ', '')) = :normalized
          AND EXISTS (SELECT 1 FROM gate_transactions g WHERE g.booking_id = b.id AND g.gate_type = 'gate_in' AND g.status = 'completed')
          AND NOT EXISTS (SELECT 1 FROM gate_transactions g WHERE g.booking_id = b.id AND g.gate_type = 'gate_out' AND g.status = 'completed')
-         AND NOT EXISTS (SELECT 1 FROM booking_containers bc WHERE bc.booking_id = b.id AND NOT EXISTS (
-           SELECT 1 FROM container_confirmation_audits a WHERE a.booking_id = bc.booking_id AND a.container_id = bc.container_id))
          AND NOT EXISTS (SELECT 1 FROM yard_tasks y WHERE y.booking_id = b.id AND y."IsDeleted" = false
            AND lower(y."Status") NOT IN ('completed', 'cancelled', 'canceled'))
        ORDER BY b.updated_at DESC

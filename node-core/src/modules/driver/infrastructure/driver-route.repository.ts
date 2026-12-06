@@ -16,7 +16,7 @@ export interface DriverRouteRow {
   driverId?: string; driverName?: string; truckPlate?: string; bookingCode?: string; bookingType?: string; bookingStatus?: string;
   gateInAt?: string; gateOutAt?: string | null; containerConfirmedAt?: string | null;
   arrivedAt?: string | null; currentNodeId?: string | null; destinationKey?: string | null;
-  yardCompletedAt?: string | null; exitGateCode?: string | null;
+  yardCompletedAt?: string | null; yardOpenTasks?: number; exitGateCode?: string | null;
   vehicleDwell?: {
     deadlineAt: string; exitedAt: string | null; feeVnd: number | null;
   } | null;
@@ -46,6 +46,7 @@ export const driverRouteQuery = `
    WHEN ri.map_data->>'source'='demo_admission' THEN 'demo_admission' END AS "destinationSource",
  ri.id AS "instructionId",ri.from_gate AS "fromGate",ri.route_detail AS "routeDetail",ri.map_data AS "mapData",
  au.confirmed_at AS "containerConfirmedAt",ev.occurred_at AS "yardCompletedAt",
+ (SELECT count(*)::int FROM yard_tasks yt WHERE yt.booking_id=b.id AND yt."IsDeleted"=false AND lower(yt."Status") NOT IN ('completed','cancelled','canceled')) AS "yardOpenTasks",
  pr.arrived_at AS "arrivedAt",vehicle_position.current_node_id AS "currentNodeId",pr.destination_key AS "destinationKey",
  exit_gate.code AS "exitGateCode"
  FROM bookings b
@@ -153,26 +154,6 @@ export class DriverRouteRepository {
         VALUES($1,$2,now(),$3,$4,now()) ON CONFLICT(gate_transaction_id,container_id) DO UPDATE
         SET arrived_at=CASE WHEN driver_route_progress.destination_key=excluded.destination_key THEN driver_route_progress.arrived_at ELSE excluded.arrived_at END,
         current_node_id=excluded.current_node_id,destination_key=excluded.destination_key,updated_at=now()`,[row.gateTransactionId,containerId,nodeId,destinationKey]);
-      await client.query('COMMIT');
-    } catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
-  }
-  async confirm(driverId: string,containerId: string,bookingId: string,condition: string,notes?: string): Promise<void> {
-    const client=await getClient();
-    try {
-      await client.query('BEGIN');
-      const row=await this.locked(client,driverId,containerId,bookingId);
-      if (!row.containerConfirmedAt) {
-        if (row.bookingStatus !== 'checked_in') throw new ConflictError('Booking cần đang thực hiện giao nhận.');
-        if (!row.yardCompletedAt) throw new ConflictError('Chưa hoàn tất thao tác bãi của booking này.');
-        if (!row.arrivedAt || normalizeDestinationKey(row.destinationKey)!==routeDestinationKey(row)) throw new ConflictError('Vui lòng xác nhận đã đến đúng điểm giao nhận.');
-        await client.query(`INSERT INTO container_confirmation_audits(id,booking_id,container_id,driver_id,condition,notes,container_status_after,confirmed_at,created_at)
-          VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,now(),now()) ON CONFLICT(booking_id,container_id) DO NOTHING`,
-          [bookingId,containerId,driverId,condition,notes ?? null,row.bookingType==='dropoff'?'in_yard':'moving']);
-        await client.query(`UPDATE containers SET status=$2::container_status,updated_at=now() WHERE id=$1`,[containerId,row.bookingType==='dropoff'?'in_yard':'moving']);
-        await client.query(`UPDATE bookings b SET status='completed' WHERE b.id=$1 AND b.status='checked_in'
-          AND NOT EXISTS(SELECT 1 FROM booking_containers bc WHERE bc.booking_id=b.id AND NOT EXISTS(
-            SELECT 1 FROM container_confirmation_audits a WHERE a.booking_id=b.id AND a.container_id=bc.container_id))`,[bookingId]);
-      }
       await client.query('COMMIT');
     } catch(error){await client.query('ROLLBACK');throw error;}finally{client.release();}
   }
