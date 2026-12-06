@@ -100,6 +100,29 @@ test('manifest retries never update an existing appointment or write an arrival 
   expect(mutations).toHaveLength(1);
   expect(mutations[0]).toContain('UPDATE bookings');
   expect(mutations[0]).not.toMatch(/appointment_start|appointment_end|valid_from|valid_to/);
+  const transactionQueries = sequelize.query.mock.calls
+    .filter(([, options]) => options.transaction?.id === 'first-sync')
+    .map(([sql]) => sql);
+  expect(transactionQueries.at(-1)).toBe('SET CONSTRAINTS ALL IMMEDIATE');
+});
+
+test.each([null, '2000-01-01T14:00:00+07:00'])('manifest skips new bookings without a usable fallback appointment (%s)', async vesselEta => {
+  const originalEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'development';
+  sequelize.transaction.mockImplementationOnce((_options, run) => run({ id: 'expired-manifest' }));
+  sequelize.query.mockImplementation(async sql => sql.includes('FROM shipping_manifests')
+    ? [{ bookings: [{ id: 'BK-OLD', status: 'Ready', driverName: 'Driver One', licensePlate: '43C-123.45', vesselEta }] }]
+    : []);
+  try {
+    await service.syncManifestGateBookings();
+  } finally {
+    process.env.NODE_ENV = originalEnv;
+  }
+  const transactionQueries = sequelize.query.mock.calls
+    .filter(([, options]) => options.transaction?.id === 'expired-manifest')
+    .map(([sql]) => sql);
+  expect(transactionQueries).toHaveLength(1);
+  expect(transactionQueries[0]).toContain('FROM bookings WHERE booking_code');
 });
 
 test.each(['arrived','called','acknowledged','withdrawn'])('%s vehicles cannot be called again during the early window', status => {
@@ -142,6 +165,12 @@ test('full capacity stops a manual call inside the transaction before an entry o
   admission.requireSpace.mockRejectedValueOnce(Object.assign(new Error('Bãi đã đủ sức chứa'),{statusCode:409}));
   await expect(service.act(id,'Dispatcher',id,'call',{expectedVersion:1})).rejects.toMatchObject({statusCode:409});
   expect(sequelize.query).toHaveBeenCalledTimes(3);
+});
+test('an automatic call rechecks the pause after acquiring the admission lock', async () => {
+  sequelize.query.mockResolvedValueOnce([{ automatic: false }]);
+  await expect(service.act(null, 'Dispatcher', id, 'call', { expectedVersion: 1 })).rejects.toMatchObject({ statusCode: 409 });
+  expect(admission.lock.mock.invocationCallOrder.at(-1)).toBeLessThan(sequelize.query.mock.invocationCallOrder[0]);
+  expect(sequelize.query).toHaveBeenCalledTimes(1);
 });
 test('late classification uses arrival timestamp, not time spent waiting for the port', () => {
   expect(decorate({...base,dispatch:{status:'ready',arrivedAt:base.appointmentStart}},new Date('2026-10-17T05:00:00Z')).coordination.isLate).toBe(false);
@@ -192,6 +221,7 @@ test.each([
   ['Driver','post','/'+id+'/call'],
   ['Dispatcher','post','/'+id+'/arrive'],
   ['Transport Company','post','/'+id+'/call'],
+  ['Transport Company','put','/automatic-admission'],
 ])('%s cannot %s %s',async(role,method,path)=>{
   const response=await request(app)[method]('/dispatch'+path).set('Authorization','Bearer '+token(role)).send({expectedVersion:0});
   expect(response.status).toBe(403);
@@ -200,12 +230,30 @@ test.each([
 test('unauthenticated board is rejected',async()=>{
   expect((await request(app).get('/dispatch/board?date=2026-10-17')).status).toBe(401);
 });
-test('board requests only a page of three and returns counts for the full queue', async () => {
+test('dispatcher can pause automatic admission and the next board read exposes the persisted setting', async () => {
+  sequelize.query.mockResolvedValueOnce([]).mockResolvedValueOnce([{ automatic: false }])
+    .mockResolvedValueOnce([{ page: 1, total: 0, bookings: [], inside: 0, occupied: 0, automatic: false }]);
+  const auth = 'Bearer ' + token('Dispatcher');
+  const update = await request(app).put('/dispatch/automatic-admission').set('Authorization', auth).send({ automatic: false });
+  expect(update.body.data).toEqual({ automatic: false });
+  expect(sequelize.query.mock.calls[0][0]).toContain('pg_advisory_xact_lock');
+  expect(sequelize.query.mock.calls[1][1].replacements).toMatchObject({ automatic: false, userId: id });
+  const board = await request(app).get('/dispatch/board?date=2026-10-17').set('Authorization', auth);
+  expect(board.body.data.yard.automatic).toBe(false);
+});
+test('board reads its page and queue counts without waiting for manifest synchronization', async () => {
   const snapshot = { page: 2, total: 5, ready: 2, absent: 3, called: 0, inside: 5, occupied: 5,
     bookings: [{ ...base, group: 'inside' }, { ...base, id: 'another-booking', group: 'inside' }] };
   sequelize.query.mockResolvedValueOnce([snapshot]);
-  const response = await request(app).get('/dispatch/board?date=2026-10-17&filter=inside&page=2')
-    .set('Authorization', 'Bearer ' + token('Dispatcher'));
+  const previousEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'development';
+  let response;
+  try {
+    response = await request(app).get('/dispatch/board?date=2026-10-17&filter=inside&page=2')
+      .set('Authorization', 'Bearer ' + token('Dispatcher'));
+  } finally {
+    process.env.NODE_ENV = previousEnv;
+  }
   expect(response.status).toBe(200);
   expect(response.body.data).toMatchObject({ counts: { ready: 2, absent: 3, called: 0 },
     pagination: { page: 2, pageSize: 3, total: 5 }, yard: { inside: 5 } });

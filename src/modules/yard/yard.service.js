@@ -1,4 +1,5 @@
 'use strict';
+const { formatYardPosition, normalizeYardPosition } = require('../../utils/yard-position');
 
 const { Op } = require('sequelize');
 const { assertDriverHandedOver } = require('./gate-out-handover-guard');
@@ -137,7 +138,7 @@ async function ensureInitialDataImpl() {
       yard_bay: bay,
       yard_row: row,
       yard_tier: slot ? String(slot.tier) : null,
-      yard_slot: slot ? `${slot.block}-${bay}-${row}-${slot.tier}` : 'Chưa xếp vị trí',
+      yard_slot: slot ? formatYardPosition(slot.block, bay, row, slot.tier) : 'Chưa xếp vị trí',
       slot_status: slot ? 'Occupied' : 'Available',
       blocking_containers: 0,
       flow_step: 1, // xe đã qua cổng vào
@@ -381,7 +382,7 @@ async function getOutboundPreparationRequests({ status, search, vessel, page = 1
     const validRowNum = (seq % 5) + 1; // Row 01, 02, 03, 04, 05
     const bayStr = String(validBayNum).padStart(2, '0');
     const rowStr = String(validRowNum).padStart(2, '0');
-    const slotStr = `B04-${bayStr}-${rowStr}-${tierNum}`;
+    const slotStr = formatYardPosition('B04', bayStr, rowStr, tierNum);
 
     const outboundStack = [
       {
@@ -706,7 +707,7 @@ async function createGateOutRequest(data, userId) {
     yard_bay: data.yardBay || '04',
     yard_row: data.yardRow || '10',
     yard_tier: data.yardTier || '2',
-    yard_slot: data.yardSlot || `${data.yardBlock || 'B'}-${data.yardBay || '04'}-${data.yardRow || '10'}-${data.yardTier || '2'}`,
+    yard_slot: normalizeYardPosition(data.yardSlot) || formatYardPosition(data.yardBlock || 'B', data.yardBay || 4, data.yardRow || 10, data.yardTier || 2),
     slot_status: 'Occupied',
     blocking_containers: data.blockingContainers || 0,
     rtg_crane: data.rtgCrane || 'RTG-05',
@@ -835,7 +836,7 @@ function formatGateOutRequest(req, slotMap) {
     vessel: req.vessel_name,
     weight: req.weight_kg,
     sealNumber: req.seal_number,
-    position: req.yard_slot,
+    position: normalizeYardPosition(req.yard_slot),
     block: req.yard_block,
     bay: req.yard_bay,
     row: req.yard_row,
@@ -1256,7 +1257,8 @@ async function recordContainerMovement(data = {}, userId = null) {
 /**
  * Thao tác Đảo chuyển container chắn sang ô tạm (Chiều Nhập 5A & Chiều Xuất 5B).
  */
-async function unstackMove(id, { direction = 'inbound', targetSlot = 'B04-02-05-1', equipmentCode = 'RS-01', operatorName = 'Trần Văn Hùng', blockingContainerNo } = {}, userId) {
+async function unstackMove(id, { direction = 'inbound', targetSlot = 'B04.02.05.1', equipmentCode = 'RS-01', operatorName = 'Trần Văn Hùng', blockingContainerNo } = {}, userId) {
+  targetSlot = normalizeYardPosition(targetSlot);
   if (direction === 'outbound') {
     const [cRows] = await sequelize.query(`SELECT container_no FROM export_booking_containers WHERE id = :id LIMIT 1`, { replacements: { id } });
     const contNo = cRows[0]?.container_no || 'NXPU6100011';
@@ -1301,7 +1303,9 @@ async function unstackMove(id, { direction = 'inbound', targetSlot = 'B04-02-05-
         LEFT JOIN LATERAL (
           SELECT "ContainerNo" FROM yard_tasks
           WHERE ("IsDeleted" IS NOT TRUE OR "IsDeleted" IS NULL) AND ("Status" NOT IN ('GatedOut', 'Cancelled'))
-            AND ("ToLocation" LIKE yb.code || '-' || LPAD(ys.bay::text, 2, '0') || '-' || LPAD(ys.row_no::text, 2, '0') || '-' || ys.tier::text || '%')
+            AND (replace("ToLocation", '-', '.') IN (
+              concat_ws('.', yb.code, lpad(ys.bay::text, greatest(2, length(ys.bay::text)), '0'), lpad(ys.row_no::text, greatest(2, length(ys.row_no::text)), '0'), ys.tier),
+              concat_ws('.', yb.code, ys.bay, ys.row_no, ys.tier)))
           LIMIT 1
         ) yt ON true
         LEFT JOIN persistent_yard_reservations pyr ON pyr.block_code = yb.code AND pyr.bay = ys.bay AND pyr.row_no = ys.row_no AND pyr.tier = ys.tier
@@ -1326,7 +1330,7 @@ async function unstackMove(id, { direction = 'inbound', targetSlot = 'B04-02-05-
     contToMove = targetTier === 1 ? 'CAIU5506483' : 'TEMU4451923';
   }
 
-  const fromLocation = `${blk}-${String(bay).padStart(2, '0')}-${String(row).padStart(2, '0')}-${fromTier}`;
+  const fromLocation = formatYardPosition(blk, bay, row, fromTier);
 
   // 2. Cập nhật yêu cầu xuất container: Giải phóng chướng ngại vật
   req.blocking_containers = 0;
@@ -1470,6 +1474,7 @@ async function unstackMove(id, { direction = 'inbound', targetSlot = 'B04-02-05-
  * Đưa container ra vị trí bãi đệm gần đường xe chạy (Bước 6 Chiều Nhập 5A).
  */
 async function moveToBufferStage(id, { bufferSlot = 'BUFFER-GATE-01' } = {}, userId) {
+  bufferSlot = normalizeYardPosition(bufferSlot);
   const req = await findGateOutRequest(id);
   if (!req) {
     const err = new Error('Không tìm thấy yêu cầu xuất container.');
