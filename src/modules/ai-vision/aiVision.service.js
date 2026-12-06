@@ -107,7 +107,7 @@ function getAzureConfig() {
 async function analyzeWithAzureVision(imageBuffer, features = ['read', 'caption', 'tags']) {
   const { endpoint, key, configured } = getAzureConfig();
   if (!configured) {
-    const err = new Error('Dịch vụ Azure AI Vision chưa được cấu hình (thiếu AZURE_VISION_ENDPOINT / AZURE_VISION_KEY).');
+    const err = new Error('Dịch vụ nhận diện AI hiện chưa sẵn sàng. Vui lòng thử lại sau.');
     err.statusCode = 503;
     throw err;
   }
@@ -143,7 +143,7 @@ async function analyzeWithAzureVision(imageBuffer, features = ['read', 'caption'
 
   if (!attempt.ok) {
     const detail = attempt.data?.error?.message || `HTTP ${attempt.status}`;
-    const err = new Error(`Azure AI Vision từ chối xử lý ảnh: ${detail}`);
+    const err = new Error('Không thể xử lý ảnh tải lên. Vui lòng kiểm tra lại định dạng hoặc độ nét ảnh.');
     err.statusCode = 502;
     throw err;
   }
@@ -239,7 +239,7 @@ function parseVnDate(str) {
 async function analyzePdfWithAzureRead(pdfBuffer) {
   const { endpoint, key, configured } = getAzureConfig();
   if (!configured) {
-    const err = new Error('Dịch vụ Azure AI Vision chưa được cấu hình (thiếu AZURE_VISION_ENDPOINT / AZURE_VISION_KEY).');
+    const err = new Error('Dịch vụ nhận diện AI hiện chưa sẵn sàng. Vui lòng thử lại sau.');
     err.statusCode = 503;
     throw err;
   }
@@ -258,14 +258,14 @@ async function analyzePdfWithAzureRead(pdfBuffer) {
   if (!submitRes.ok) {
     const errData = await submitRes.json().catch(() => ({}));
     const detail = errData?.error?.message || `HTTP ${submitRes.status}`;
-    const err = new Error(`Azure AI Vision từ chối xử lý PDF: ${detail}`);
+    const err = new Error('Không thể xử lý tệp PDF tải lên. Vui lòng kiểm tra lại tệp.');
     err.statusCode = 502;
     throw err;
   }
 
   const operationLocation = submitRes.headers.get('operation-location') || submitRes.headers.get('Operation-Location');
   if (!operationLocation) {
-    const err = new Error('Azure Read API không trả về Operation-Location để đọc kết quả PDF.');
+    const err = new Error('Hệ thống chưa đọc được tệp PDF này. Vui lòng thử lại.');
     err.statusCode = 502;
     throw err;
   }
@@ -281,14 +281,14 @@ async function analyzePdfWithAzureRead(pdfBuffer) {
     pollData = await pollRes.json().catch(() => ({}));
     if (pollData?.status === 'succeeded') break;
     if (pollData?.status === 'failed') {
-      const err = new Error('Azure AI Vision không thể đọc nội dung tệp PDF này.');
+      const err = new Error('Không thể đọc nội dung tệp PDF này. Vui lòng tải bản rõ nét hơn.');
       err.statusCode = 502;
       throw err;
     }
   }
 
   if (!pollData || pollData.status !== 'succeeded') {
-    const err = new Error('Hết thời gian chờ Azure AI Vision đọc tệp PDF. Vui lòng thử lại hoặc dùng tệp nhẹ hơn.');
+    const err = new Error('Quá thời gian xử lý tệp PDF. Vui lòng thử lại hoặc dùng tệp nhẹ hơn.');
     err.statusCode = 504;
     throw err;
   }
@@ -337,9 +337,9 @@ async function extractDocument({ imageBase64, fileBase64, docType = 'AUTO' }) {
   const containers = extractContainersFromText(rawText);
   const primaryContainer = containers[0] || null;
   if (primaryContainer && !primaryContainer.valid) {
-    warnings.push(`Mã container ${primaryContainer.code} không khớp check-digit ISO 6346 (kỳ vọng số cuối ${primaryContainer.expectedCheckDigit}). Vui lòng kiểm tra lại.`);
+    warnings.push(`Số container ${primaryContainer.code} chưa đúng quy chuẩn (chữ số cuối dự kiến là ${primaryContainer.expectedCheckDigit}). Vui lòng kiểm tra lại.`);
   } else if (primaryContainer && primaryContainer.autoCorrected) {
-    warnings.push(`AI đã tự chuẩn hóa ký tự OCR cho mã container thành ${primaryContainer.code} theo chuẩn ISO 6346.`);
+    warnings.push(`Hệ thống đã tự chuẩn hóa số container thành ${primaryContainer.code}.`);
   }
 
   // Số Booking / Reg
@@ -428,7 +428,7 @@ async function extractDocument({ imageBase64, fileBase64, docType = 'AUTO' }) {
   }
 
   return {
-    provider: isPdf ? 'azure-ai-vision-read-pdf-3.2' : 'azure-ai-vision-4.0',
+    provider: 'nexusport-ai',
     sourceFormat: isPdf ? 'pdf' : 'image',
     pagesCount: analysis.pagesCount || 1,
     docType,
@@ -562,7 +562,7 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
     }
   }
   if (primaryContainer && !primaryContainer.valid) {
-    warnings.push(`Mã ${detectedContainerNo} không đạt chuẩn check-digit ISO 6346 — cần nhân viên đối chiếu mắt thường.`);
+    warnings.push(`Số container ${detectedContainerNo} chưa đúng quy chuẩn — cần nhân viên đối chiếu trực tiếp.`);
   }
 
   const normExpectedSeal = String(expectedSealNo || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -603,7 +603,7 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
       'Ảnh tải lên không phải ảnh chụp vỏ container thực tế. Vui lòng tải ảnh chụp trực tiếp thân, vách, cửa hoặc niêm phong container để AI giám định EIR.'
     );
     return {
-      provider: 'azure-ai-vision-4.0',
+      provider: 'nexusport-ai',
       condition: 'NOT_A_CONTAINER',
       isContainerPhoto: false,
       damageType: null,
@@ -651,7 +651,7 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
         severity: g.severity,
         reason: `Phát hiện ${g.count} vị trí ${g.labelVi.toLowerCase()} (độ tin cậy ${Math.round(g.maxConf * 100)}%)`,
         matchedSignals: [g.labelVi],
-        source: 'yolov8n-container-damage-v1',
+        source: 'nexusport-ai',
       });
     }
   }
@@ -692,8 +692,8 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
   );
 
   return {
-    provider: yoloUsed ? 'yolov8n-container-damage-v1 + azure-ai-vision-4.0' : 'azure-ai-vision-4.0',
-    yoloModel: yoloUsed ? (yoloResult.model || 'yolov8n-container-damage-v1') : null,
+    provider: 'nexusport-ai',
+    yoloModel: null,
     condition, // 'SOUND' | 'DAMAGED' | 'NOT_A_CONTAINER'
     isContainerPhoto: true,
     damageType,
