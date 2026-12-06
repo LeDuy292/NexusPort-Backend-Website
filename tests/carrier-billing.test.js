@@ -3,18 +3,30 @@ jest.mock('../src/modules/yard/yard-shifting-charges',()=>({payosReady:jest.fn((
 const {sequelize}=require('../src/config/database');
 const svc=require('../src/modules/carrier-billing/billing.service');
 beforeEach(()=>jest.clearAllMocks());
-test('monthly schedule is first day at 08:00 Vietnam, including year rollover',()=>{
- expect(svc.nextMonthly(new Date('2026-12-06T01:00:00Z')).toISOString()).toBe('2027-01-01T01:00:00.000Z');
- expect(svc.nextMonthly(new Date('2026-01-31T20:00:00Z')).toISOString()).toBe('2026-03-01T01:00:00.000Z');
+test('billing no longer exposes email scheduling',()=>{
+ expect(svc.nextMonthly).toBeUndefined();expect(svc.preferences).toBeUndefined();
 });
 test('missing company membership is denied rather than returning global billing',async()=>{
  sequelize.query.mockResolvedValue([]);
  await expect(svc.company({id:'user'})).rejects.toMatchObject({statusCode:403});
 });
+test('receipt rejects invalid kind and cannot disclose another company transaction',async()=>{
+ await expect(svc.receipt({id:'user'},'invalid','11111111-1111-1111-1111-111111111111')).rejects.toMatchObject({statusCode:422});
+ sequelize.query.mockResolvedValueOnce([{carrier_id:'company-a'}]).mockResolvedValueOnce([{name:'A'}]).mockResolvedValueOnce([]);
+ await expect(svc.receipt({id:'user'},'dwell','11111111-1111-1111-1111-111111111111')).rejects.toMatchObject({statusCode:404});
+ expect(sequelize.query.mock.calls[2][1].replacements.cid).toBe('company-a');
+});
+test('receipt uses persisted payment status and reference without inventing tax invoice',async()=>{
+ sequelize.query.mockResolvedValueOnce([{carrier_id:'company-a'}]).mockResolvedValueOnce([{name:'A',taxCode:'DEMO'}])
+ .mockResolvedValueOnce([{id:'charge',amount:50000,status:'PAID',reference:'BANK-REF',paidAt:'2026-12-06'}]);
+ const r=await svc.receipt({id:'user'},'dwell','11111111-1111-1111-1111-111111111111');
+ expect(r).toMatchObject({amount:50000,status:'PAID',reference:'BANK-REF'});
+ expect(r.notice).toContain('Không thay thế hóa đơn điện tử');
+});
 test('overview scopes every financial query to company and bounds pagination',async()=>{
  sequelize.query.mockResolvedValue([]);
  await svc.overview('company-a',2);
- expect(sequelize.query).toHaveBeenCalledTimes(5);
+ expect(sequelize.query).toHaveBeenCalledTimes(4);
  for(const [sql,opts] of sequelize.query.mock.calls){expect(sql).toContain(':cid');expect(opts.replacements.cid).toBe('company-a');}
  await expect(svc.overview('company-a',-1)).rejects.toMatchObject({statusCode:422});
 });

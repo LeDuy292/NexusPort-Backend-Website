@@ -14,7 +14,7 @@ async function company(user) {
 async function overview(cid, page = 1) {
   if (!Number.isInteger(page) || page < 1 || page > 10000) throw fail('Trang không hợp lệ.', 422);
   const rep = { cid, offset: (page - 1) * 20 };
-  const [payments, dwell, shifting, settings, totals] = await Promise.all([
+  const [payments, dwell, shifting, totals] = await Promise.all([
     read(`SELECT p.id,p.number,p.amount,p.status,p.created_at AS "createdAt",d.number AS "orderNumber",d.id AS "orderId"
       FROM eport_service_payments p JOIN eport_service_drafts d ON d.id=p.draft_id
       WHERE d.carrier_id=:cid ORDER BY p.created_at DESC,p.id LIMIT 21 OFFSET :offset`, rep),
@@ -27,26 +27,10 @@ async function overview(cid, page = 1) {
       WHERE b.carrier_id=:cid AND d.calculated_fee_vnd>0 ORDER BY d.exited_at DESC,d.gate_in_id LIMIT 21 OFFSET :offset`, rep),
     read(`SELECT id,code,container_no AS plate,amount,status,created_at AS "exitedAt",reason FROM yard_shifting_charges
       WHERE carrier_id=:cid ORDER BY created_at DESC,id LIMIT 21 OFFSET :offset`,rep),
-    read('SELECT enabled,next_at AS "nextAt",last_sent_at AS "lastSentAt",last_error AS "lastError" FROM carrier_billing_mail WHERE carrier_id=:cid',rep),
     read(`SELECT COALESCE(sum(COALESCE(d.adjusted_fee_vnd,d.calculated_fee_vnd)) FILTER(WHERE d.revision>0 AND COALESCE(d.adjusted_fee_vnd,d.calculated_fee_vnd)>0 AND p.status IS DISTINCT FROM 'PAID'),0) AS "dwellUnpaid"
       FROM vehicle_dwell_visits d JOIN bookings b ON b.id=d.booking_id LEFT JOIN carrier_dwell_payments p ON p.gate_in_id=d.gate_in_id WHERE b.carrier_id=:cid`,rep),
   ]);
-  return { payments: payments.slice(0,20), dwell: dwell.slice(0,20), shifting: shifting.slice(0,20), paymentHasNext: payments.length>20, extraHasNext: dwell.length>20||shifting.length>20, settings: settings[0] || {enabled:false}, totals:totals[0] };
-}
-function nextMonthly(now = new Date()) {
-  const vn = new Date(now.getTime() + 7*3600000);
-  return new Date(Date.UTC(vn.getUTCFullYear(),vn.getUTCMonth()+1,1,1));
-}
-async function preferences(user, enabled) {
-  if (typeof enabled !== 'boolean') throw fail('Cấu hình không hợp lệ.',422);
-  const cid=await company(user);
-  const [carrier]=await read('SELECT email FROM carriers WHERE id=:cid',{cid});
-  if (enabled && (!carrier?.email || carrier.email.endsWith('.invalid'))) throw fail('Cần email liên hệ hợp lệ của công ty trước khi bật gửi báo cáo.',422);
-  await sequelize.query(`INSERT INTO carrier_billing_mail(carrier_id,enabled,next_at,updated_by) VALUES(:cid,:enabled,:next,:actor)
-    ON CONFLICT(carrier_id) DO UPDATE SET enabled=excluded.enabled,updated_by=excluded.updated_by,
-    next_at=CASE WHEN carrier_billing_mail.enabled THEN carrier_billing_mail.next_at ELSE excluded.next_at END`,
-    {replacements:{cid,enabled,next:nextMonthly(),actor:user.id}});
-  return {enabled};
+  return { payments: payments.slice(0,20), dwell: dwell.slice(0,20), shifting: shifting.slice(0,20), paymentHasNext: payments.length>20, extraHasNext: dwell.length>20||shifting.length>20, totals:totals[0] };
 }
 async function payment(user,id) {
   if(!uuid.test(id)) throw fail('Mã phí không hợp lệ.',422);
@@ -80,4 +64,30 @@ async function payment(user,id) {
     return {checkoutUrl:info.checkoutUrl,status:'PENDING'};
   });
 }
-module.exports={company,overview,preferences,payment,nextMonthly,read};
+async function receipt(user,kind,id) {
+  if(!uuid.test(id)||!['gate','dwell','shifting'].includes(kind))throw fail('Phiếu thanh toán không hợp lệ.',422);
+  const cid=await company(user);
+  const rep={id,cid};
+  const [buyer]=await read('SELECT company_name AS name,tax_code AS "taxCode",address FROM carriers WHERE id=:cid',{cid});
+  let rows;
+  if(kind==='gate') rows=await read(`SELECT p.id,p.number AS code,d.number AS "bookingCode",'Thanh toán lịch cổng / đơn dịch vụ' AS title,
+    p.amount,p.amount AS "originalAmount",p.status,p.created_at AS "createdAt",
+    CASE WHEN p.status='SUCCEEDED' THEN p.updated_at END AS "paidAt",p.bank_reference AS reference
+    FROM eport_service_payments p JOIN eport_service_drafts d ON d.id=p.draft_id WHERE p.id=:id AND d.carrier_id=:cid`,rep);
+  if(kind==='dwell') rows=await read(`SELECT d.gate_in_id AS id,b.booking_code AS code,b.booking_code AS "bookingCode",d.vehicle_plate AS plate,
+    'Quá giờ lưu trú' AS title,d.calculated_fee_vnd AS "originalAmount",COALESCE(d.adjusted_fee_vnd,d.calculated_fee_vnd) AS amount,
+    CASE WHEN d.adjusted_fee_vnd=0 THEN 'WAIVED' WHEN p.status='PAID' THEN 'PAID' WHEN d.revision=0 THEN 'REVIEW' ELSE 'UNPAID' END AS status,
+    d.entered_at AS "enteredAt",d.deadline_at AS "deadlineAt",d.exited_at AS "exitedAt",d.exited_at AS "createdAt",
+    GREATEST(0,ceil(extract(epoch FROM d.exited_at-d.deadline_at)/60)) AS "overdueMinutes",
+    d.rate_vnd AS "rateVnd",p.paid_at AS "paidAt",p.bank_reference AS reference,r.reason
+    FROM vehicle_dwell_visits d JOIN bookings b ON b.id=d.booking_id LEFT JOIN carrier_dwell_payments p ON p.gate_in_id=d.gate_in_id
+    LEFT JOIN vehicle_dwell_reviews r ON r.gate_in_id=d.gate_in_id AND r.revision=d.revision
+    WHERE d.gate_in_id=:id AND b.carrier_id=:cid AND d.calculated_fee_vnd>0`,rep);
+  if(kind==='shifting')rows=await read(`SELECT id,code,booking_code AS "bookingCode",container_no AS plate,'Phí đảo container' AS title,
+    amount,amount AS "originalAmount",status,reason,created_at AS "createdAt",paid_at AS "paidAt",payment_ref AS reference
+    FROM yard_shifting_charges WHERE id=:id AND carrier_id=:cid`,rep);
+  if(!rows?.[0])throw fail('Không tìm thấy phiếu thanh toán.',404);
+  return { ...rows[0],number:`PT-${kind.toUpperCase()}-${id}`,buyer,
+    notice:'PHIẾU THANH TOÁN DEMO — Không thay thế hóa đơn điện tử hoặc chứng từ thuế. Không kê khai VAT trên phiếu này.' };
+}
+module.exports={company,overview,payment,read,receipt};

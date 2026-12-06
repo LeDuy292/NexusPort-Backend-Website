@@ -941,8 +941,8 @@ class CargoNotificationService {
    * Lấy danh sách thông báo của chủ hàng
    */
   async getNotifications({ userId, companyId, taxCode, priority, direction, isRead, limit = 50, offset = 0 }) {
-    let whereClauses = ['1=1'];
-    const replacements = { limit: Number(limit), offset: Number(offset) };
+    let whereClauses = ["(event_type IS DISTINCT FROM 'VehicleDwellPaymentDue' OR recipient_user_id=:billingViewer)"];
+    const replacements = { limit: Number(limit), offset: Number(offset), billingViewer:userId||null };
 
     if (userId || companyId || taxCode) {
       const parts = [];
@@ -1000,14 +1000,15 @@ class CargoNotificationService {
   /**
    * Đánh dấu 1 thông báo đã đọc
    */
-  async markAsRead(notificationId) {
+  async markAsRead(notificationId, userId = null) {
     const [result] = await sequelize.query(`
       UPDATE cargo_notifications
       SET is_read = true, read_at = now()
       WHERE id = :notificationId
+        AND (event_type IS DISTINCT FROM 'VehicleDwellPaymentDue' OR recipient_user_id=:userId)
       RETURNING *
     `, {
-      replacements: { notificationId },
+      replacements: { notificationId, userId },
       type: sequelize.QueryTypes.UPDATE,
     });
     return result[0];
@@ -1017,8 +1018,8 @@ class CargoNotificationService {
    * Đánh dấu tất cả thông báo đã đọc
    */
   async markAllAsRead({ userId, companyId, taxCode }) {
-    let whereClauses = ['is_read = false'];
-    const replacements = {};
+    let whereClauses = ['is_read = false', "(event_type IS DISTINCT FROM 'VehicleDwellPaymentDue' OR recipient_user_id=:billingViewer)"];
+    const replacements = {billingViewer:userId||null};
 
     if (userId || companyId || taxCode) {
       const parts = [];

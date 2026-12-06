@@ -73,6 +73,14 @@ async function review(gateInId, actorId, { revision, amountVnd, reason } = {}) {
     { replacements: { gateInId, actorId, revision, amountVnd, note }, type: QueryTypes.SELECT }
   );
   if (!record) throw fail('Chỉ được xác nhận theo biểu phí hoặc miễn toàn bộ do lỗi cảng; khoản phí đã xử lý không được sửa.');
+  try {
+    const { getIO } = require('../../config/socket');
+    const io = getIO();
+    if (io) {
+      const notifications = await sequelize.query("SELECT recipient_user_id FROM cargo_notifications WHERE document_type='vehicle_dwell' AND document_id=:id", {replacements:{id:gateInId},type:QueryTypes.SELECT});
+      for (const row of notifications) io.to(`user:${row.recipient_user_id}`).emit('cargo_notification:new', {eventType:'VehicleDwellPaymentDue'});
+    }
+  } catch (error) { console.warn('[VehicleDwell] Notification refresh failed:',error.message); }
   return record;
 }
 
