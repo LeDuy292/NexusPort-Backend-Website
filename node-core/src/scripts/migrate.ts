@@ -4,7 +4,7 @@ import { resolve } from 'path';
 import pool from '../infrastructure/database/db';
 import { connectWithCapacityRetry } from '../infrastructure/database/connection-capacity';
 
-async function main() {
+export async function main() {
   let lastNotice = 0;
   const client = await connectWithCapacityRetry(() => pool.connect(), {
     timeoutMs: 30000,
@@ -37,8 +37,22 @@ async function main() {
           continue;
         }
       }
-      await client.query(await readFile(resolve(folder, file), 'utf8'));
       const version = file.slice(0, 12);
+      const sql = await readFile(resolve(folder, file), 'utf8');
+      if (file === '20261206_081_eport_ai_document_check.sql') {
+        // 081 shipped without a transaction or schema-version insert. Keep the
+        // deployed SQL unchanged; its idempotent DDL/seeds also repair retries
+        // after a previous run created the tables but failed verification.
+        await client.query('BEGIN');
+        await client.query(sql);
+        await client.query(
+          'INSERT INTO nexusport_schema_versions(version, description) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+          [version, 'AI document checks for ePort import/export'],
+        );
+        await client.query('COMMIT');
+      } else {
+        await client.query(sql);
+      }
       if (!(await client.query('SELECT 1 FROM nexusport_schema_versions WHERE version=$1', [version])).rowCount)
         throw new Error(`Migration did not record its version: ${file}`);
       console.log(`Applied and verified: ${file}`);
@@ -49,7 +63,7 @@ async function main() {
     client.release();
   }
 }
-main().catch(error => {
+if (require.main === module) main().catch(error => {
   console.error(error.code === '53300'
     ? '[DB] No PostgreSQL slot became available after 30s. Node Core was not started. Close unused DB clients or increase the database connection capacity, then retry npm run dev.'
     : error.message);
