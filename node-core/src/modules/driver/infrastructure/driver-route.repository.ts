@@ -45,7 +45,7 @@ export const driverRouteQuery = `
    WHEN dest.slot_id IS NOT NULL THEN 'container_position' WHEN pres.block_code IS NOT NULL THEN 'reservation_record'
    WHEN ri.map_data->>'source'='demo_admission' THEN 'demo_admission' END AS "destinationSource",
  ri.id AS "instructionId",ri.from_gate AS "fromGate",ri.route_detail AS "routeDetail",ri.map_data AS "mapData",
- au.confirmed_at AS "containerConfirmedAt",ev.occurred_at AS "yardCompletedAt",
+ au.confirmed_at AS "containerConfirmedAt",COALESCE(ev.occurred_at,gor.released_at) AS "yardCompletedAt",
  (SELECT count(*)::int FROM yard_tasks yt WHERE yt.booking_id=b.id AND yt."IsDeleted"=false AND lower(yt."Status") NOT IN ('completed','cancelled','canceled')) AS "yardOpenTasks",
  pr.arrived_at AS "arrivedAt",vehicle_position.current_node_id AS "currentNodeId",pr.destination_key AS "destinationKey",
  exit_gate.code AS "exitGateCode"
@@ -108,6 +108,9 @@ export const driverRouteQuery = `
    AND e.operation_status='Completed' AND e.occurred_at>=gt.checked_at
    AND (op."Id" IS NULL OR e.operation_id=op."Id") AND e.occurred_at<=COALESCE(ex.checked_at,now())
    ORDER BY e.occurred_at DESC LIMIT 1) ev ON true
+ LEFT JOIN LATERAL (SELECT r.released_at FROM yard_gate_out_requests r WHERE r.status='COMPLETED' AND r.released_at>=gt.checked_at
+   AND r.booking_code=b.booking_code AND upper(trim(r.container_id))=upper(trim(c.container_no))
+   AND r.released_at<=COALESCE(ex.checked_at,now()) ORDER BY r.released_at DESC LIMIT 1) gor ON true
  LEFT JOIN driver_route_progress pr ON pr.gate_transaction_id=gt.id AND pr.container_id=c.id
  LEFT JOIN LATERAL (SELECT p.current_node_id FROM driver_route_progress p WHERE p.gate_transaction_id=gt.id
    AND p.current_node_id IS NOT NULL ORDER BY p.updated_at DESC,p.container_id DESC LIMIT 1) vehicle_position ON true
