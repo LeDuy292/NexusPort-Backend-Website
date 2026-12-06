@@ -8,15 +8,16 @@
 
 ## Hàng nhập
 
-- Lượt `vessel_discharge`, `verified`, active, đã vào bãi, chưa hoàn tất và còn hạn.
-- Có declaration hàng đầy và quyền công ty với đúng lượt đó.
+- Danh sách lấy theo **e-D/O của công ty**: trạng thái đang hiệu lực (không bị giữ, không bị hủy) và **còn hạn**. Không cần container đã dỡ hay đã vào bãi.
+- Mỗi container ghi trên e-D/O là một dòng; mã dòng ổn định = `md5(số e-D/O|số container)`.
+- e-D/O hết hạn, bị giữ hoặc bị hủy không hiện trong danh sách.
 - DO/eDO là khai báo của khách; cảng đối chiếu chứng từ trước duyệt.
 - Bộ lọc nguồn được kiểm tra lại ở backend khi lưu/xác nhận, không chỉ ẩn trên UI.
 
 ## Khi không thấy dữ liệu
 
 1. Kiểm tra tài khoản/công ty và DB backend đang kết nối.
-2. Kiểm tra trạng thái Booking/lượt bãi, VGM/seal, hạn và quyền truy cập.
+2. Hàng xuất: kiểm tra trạng thái Booking/lượt bãi, VGM/seal, hạn và quyền truy cập. Hàng nhập: kiểm tra e-D/O còn hạn, không bị giữ và đúng công ty nhận hàng.
 3. Lỗi 503 do thiếu schema: đối chiếu cấu trúc nguồn với migration đang có; không sửa migration đã áp dụng hoặc tự gán công ty cho dữ liệu cũ.
 
 ## Dữ liệu Development
