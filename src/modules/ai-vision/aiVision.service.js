@@ -544,9 +544,49 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
     }
   }
 
-  const isContainerScene = /(container|cargo|shipping|freight|truck|trailer|box|metal|steel|port|shipyard|intermodal)/.test(visualText) || Boolean(detectedContainerNo);
-  if (!isContainerScene) {
-    warnings.push('Ảnh chụp chưa thể hiện rõ góc vỏ container — khuyến nghị chụp gần vách/cửa container để AI giám định chính xác nhất.');
+  // Kiểm tra xem ảnh có thực sự là ảnh chụp vỏ container / phương tiện tại cảng hay không
+  const captionLower = caption.toLowerCase();
+  const highConfTags = tags.filter((t) => (t.confidence || 0) >= 0.5).map((t) => t.name);
+  const tagText = highConfTags.join(' ');
+  const combinedVisual = `${captionLower} ${tagText}`;
+
+  const nonContainerRegex = /\b(chart|graph|diagram|screenshot|webpage|website|web page|browser|slide|presentation|infographic|document|spreadsheet|table|poster|flyer|brochure|logo|icon|cartoon|anime|illustration|drawing|sketch|meme|selfie|portrait|food|dish|meal|drink|coffee|animal|cat|dog|pet|flower|bedroom|kitchen|living room|computer screen|monitor|ui|interface)\b/i;
+  // Loại bỏ cụm "container ship" (tàu chở hàng ở nền slide/ảnh biển) khỏi tín hiệu vỏ container trực tiếp
+  const visualWithoutShip = combinedVisual.replace(/\bcontainer\s+ship\b/gi, '');
+  const hasStrongNonContainerCue =
+    nonContainerRegex.test(captionLower) ||
+    highConfTags.some((t) => /^(screenshot|chart|diagram|graph|document|webpage|website|graphic design|infographic|slide|presentation|cartoon|anime|illustration|selfie|food|animal|cat|dog|indoor|furniture)$/i.test(t));
+
+  const hasContainerCue =
+    Boolean(detectedContainerNo) ||
+    /\b(shipping container|cargo container|intermodal|container|cargo|freight|truck|trailer|tractor|shipping|corrugated|steel|metal|door|seal|port|shipyard|yard|crane|warehouse|boxcar)\b/i.test(visualWithoutShip);
+
+  const isValidContainerPhoto = Boolean(detectedContainerNo) || (hasContainerCue && !hasStrongNonContainerCue);
+
+  if (!isValidContainerPhoto) {
+    const detectedDesc = caption ? ` ("${caption}")` : '';
+    warnings.unshift(
+      `Ảnh tải lên không phải ảnh chụp vỏ container thực tế${detectedDesc}. Vui lòng tải ảnh chụp trực tiếp thân, vách, cửa hoặc niêm phong container để AI giám định EIR.`
+    );
+    return {
+      provider: 'azure-ai-vision-4.0',
+      condition: 'NOT_A_CONTAINER',
+      isContainerPhoto: false,
+      damageType: null,
+      severity: null,
+      detectedContainerNo: '',
+      containerIsoValid: null,
+      containerAutoCorrected: false,
+      containerMatchesExpected: null,
+      detectedSealNo: '',
+      sealStatus: 'NOT_VISIBLE',
+      visualCaption: caption,
+      detectedTags: tags.slice(0, 12),
+      findings: [],
+      warnings,
+      confidence: Number((captionConfidence || 0.75).toFixed(3)),
+      suggestedDescription: '',
+    };
   }
 
   const condition = matchedRule ? 'DAMAGED' : 'SOUND';
@@ -579,7 +619,8 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
 
   return {
     provider: 'azure-ai-vision-4.0',
-    condition, // 'SOUND' | 'DAMAGED'
+    condition, // 'SOUND' | 'DAMAGED' | 'NOT_A_CONTAINER'
+    isContainerPhoto: true,
     damageType,
     severity, // 'light' | 'medium' | 'severe'
     detectedContainerNo,
