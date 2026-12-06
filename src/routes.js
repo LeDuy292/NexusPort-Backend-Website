@@ -17,6 +17,7 @@ const importDocumentsRoutes = require('./modules/import-documents/importDocument
 const blImportRoutes = require('./modules/bl-import/blImport.routes');
 const cargoNotificationRoutes = require('./modules/cargo-notifications/cargoNotification.routes');
 const aiVisionRoutes = require('./modules/ai-vision/aiVision.routes');
+const damageInspectionRoutes = require('./modules/damage-inspection/damageInspection.routes');
 const { nodeEnv } = require('./config/env');
 
 const systemRoutes = Router();
@@ -390,6 +391,7 @@ const mountedRouters = [
   { prefix: '/gate-overview', tag: 'Gate Overview Direct', secured: true, router: gateOverviewRoutes },
   { prefix: '/api/ai', tag: 'Enterprise AI Vision', secured: true, router: aiVisionRoutes },
   { prefix: '/ai', tag: 'Enterprise AI Vision Direct', secured: true, router: aiVisionRoutes },
+  { prefix: '/api', tag: 'Gate Damage Inspection', secured: true, router: damageInspectionRoutes },
   { prefix: '/api', tag: 'Transport Trips', secured: true, router: tripsRoutes },
   { prefix: '/api', tag: 'RBAC Demo', secured: true, router: protectedRoutes },
 ];
