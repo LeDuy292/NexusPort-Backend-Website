@@ -11,7 +11,7 @@ public class RestackRiskDto
 public class AnalyzeBlockedContainerRequestDto
 {
     public string? ContainerNo { get; set; }
-    public string? Location { get; set; } // e.g. "C01-04-10-1"
+    public string? Location { get; set; } // e.g. "C01.04.10.1"
     public string? BlockCode { get; set; }
     public string TargetDestination { get; set; } = "Xe Đầu Kéo Cổng C";
     public bool RestackBackToOriginal { get; set; } = false;

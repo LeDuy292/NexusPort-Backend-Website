@@ -1,4 +1,5 @@
 'use strict';
+const { normalizeYardPosition } = require('../../utils/yard-position');
 const EARLY_ARRIVAL_DAYS = 3;
 const POLICY = { earlyArrivalMinutes: EARLY_ARRIVAL_DAYS * 24 * 60, lateGraceMinutes: 10, callResponseMinutes: 10 };
 const fail = (message, statusCode = 409) => Object.assign(new Error(message), { statusCode });
@@ -19,7 +20,7 @@ function decorate(booking, now = new Date()) {
   const lateAt = effective?.arrivedAt ? Date.parse(effective.arrivedAt) : time;
   const isLate = lateAt > start + POLICY.lateGraceMinutes * 60000;
   const held = effective?.holdUntil && Date.parse(effective.holdUntil) > time;
-  return { ...booking, dispatch, coordination: {
+  return { ...booking, description: normalizeYardPosition(booking.description), dispatch, coordination: {
     isLate,
     canArrive: active && !effective && withinArrivalWindow,
     canCall: Boolean(active && effective?.status === 'ready' && !held && withinArrivalWindow),

@@ -136,7 +136,7 @@ export class ReeferRepository {
         rp.last_maintained_at,
         rp.created_at,
         rp.updated_at,
-        CASE WHEN ys.id IS NOT NULL THEN CONCAT(COALESCE(yb.code, 'R'), '-', LPAD(ys.bay::text, 2, '0'), '-', ys.row_no, '-', ys.tier) ELSE NULL END AS slot_code,
+        CASE WHEN ys.id IS NOT NULL THEN concat_ws('.', COALESCE(yb.code, 'R'), lpad(ys.bay::text, greatest(2, length(ys.bay::text)), '0'), lpad(ys.row_no::text, greatest(2, length(ys.row_no::text)), '0'), ys.tier) ELSE NULL END AS slot_code,
         yb.code AS block_code,
         rps.id AS active_session_id,
         rps.container_id AS active_container_id,
@@ -214,7 +214,7 @@ export class ReeferRepository {
     const res = await query(`
       SELECT 
         rp.*,
-        CASE WHEN ys.id IS NOT NULL THEN CONCAT(COALESCE(yb.code, 'R'), '-', LPAD(ys.bay::text, 2, '0'), '-', ys.row_no, '-', ys.tier) ELSE NULL END AS slot_code,
+        CASE WHEN ys.id IS NOT NULL THEN concat_ws('.', COALESCE(yb.code, 'R'), lpad(ys.bay::text, greatest(2, length(ys.bay::text)), '0'), lpad(ys.row_no::text, greatest(2, length(ys.row_no::text)), '0'), ys.tier) ELSE NULL END AS slot_code,
         yb.code AS block_code
       FROM public.reefer_plugs rp
       LEFT JOIN public.yard_slots ys ON rp.slot_id = ys.id
@@ -468,7 +468,7 @@ export class ReeferRepository {
         c.container_no AS container_no,
         rp.plug_code,
         rp.slot_id,
-        CASE WHEN ys.id IS NOT NULL THEN CONCAT(COALESCE(yb.code, 'R'), '-', LPAD(ys.bay::text, 2, '0'), '-', ys.row_no, '-', ys.tier) ELSE NULL END AS slot_code,
+        CASE WHEN ys.id IS NOT NULL THEN concat_ws('.', COALESCE(yb.code, 'R'), lpad(ys.bay::text, greatest(2, length(ys.bay::text)), '0'), lpad(ys.row_no::text, greatest(2, length(ys.row_no::text)), '0'), ys.tier) ELSE NULL END AS slot_code,
         yb.code AS block_code,
         rpr.target_temperature,
         rpr.temp_tolerance,
@@ -528,7 +528,7 @@ export class ReeferRepository {
         c.container_no AS container_no,
         rp.plug_code,
         rp.slot_id,
-        CASE WHEN ys.id IS NOT NULL THEN CONCAT(COALESCE(yb.code, 'R'), '-', LPAD(ys.bay::text, 2, '0'), '-', ys.row_no, '-', ys.tier) ELSE NULL END AS slot_code,
+        CASE WHEN ys.id IS NOT NULL THEN concat_ws('.', COALESCE(yb.code, 'R'), lpad(ys.bay::text, greatest(2, length(ys.bay::text)), '0'), lpad(ys.row_no::text, greatest(2, length(ys.row_no::text)), '0'), ys.tier) ELSE NULL END AS slot_code,
         yb.code AS block_code,
         rpr.target_temperature,
         rpr.temp_tolerance,

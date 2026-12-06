@@ -63,8 +63,8 @@ public class YardTask : BaseEntity, IAggregateRoot
         ContainerNo = containerNo;
         BlockCode = blockCode;
         OperationType = operationType;
-        FromLocation = fromLocation;
-        ToLocation = toLocation;
+        FromLocation = YardPosition.Normalize(fromLocation);
+        ToLocation = YardPosition.Normalize(toLocation);
         Priority = priority;
         Status = status;
         ContainerType = containerType;

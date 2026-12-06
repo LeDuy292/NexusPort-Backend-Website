@@ -1,5 +1,6 @@
 import { AppError } from '../../../shared/errors/app-error';
 import { DriverRouteRepository, DriverRouteRow, routeDestinationKey } from '../infrastructure/driver-route.repository';
+import { formatYardPosition, normalizeDestinationKey, normalizeYardPosition } from '../../../shared/yard/yard-position';
 import { ValidationError, ConflictError } from '../../../shared/errors/app-error';
 import { z } from 'zod';
 import { RouteTarget, SmartRoute } from '../domain/smart-route';
@@ -22,6 +23,7 @@ export interface DriverRoute {
     gateInAt: string | null; arrivedAt: string | null; containerConfirmedAt: string | null;
     gateOutAt: string | null; currentNodeId: string | null; canArrive: boolean;
     canConfirmContainer: boolean; exitGateCode: string | null;
+    vehicleDwell?: DriverRouteRow['vehicleDwell'];
   };
   containerId: string;
   containerNumber: string;
@@ -96,7 +98,7 @@ export class DriverRouteService {
       type: row.operationType ?? null, status: row.operationStatus ?? null,
     } : null;
     result.target = slot ? {
-      type: 'slot', location: row.targetLocation || `${slot.block}-${slot.bay}-${slot.row}-${slot.tier}`,
+      type: 'slot', location: formatYardPosition(slot.block, slot.bay, slot.row, slot.tier),
       ...slot, source: row.destinationSource === 'reservation_record' ? 'reservation' : row.destinationSource ?? 'reservation',
     } : row.destinationSource === 'reservation_record' && row.reservationBlock ? {
       // Vị trí do điều độ đặt trong yêu cầu booking cổng (persistent_yard_reservations): đi đến đúng block / bay đã đặt.
@@ -105,23 +107,24 @@ export class DriverRouteService {
       row: row.reservationRow != null ? Number(row.reservationRow) : null,
       tier: row.reservationTier != null ? Number(row.reservationTier) : null, source: 'reservation',
     } : row.targetLocation?.trim() && (row.operationId || row.destinationSource === 'demo_admission') ? {
-      type: 'area', location: row.targetLocation.trim(), slotId: null,
+      type: 'area', location: normalizeYardPosition(row.targetLocation.trim()), slotId: null,
       block: null, zone: null, bay: null, row: null, tier: null, source: row.destinationSource === 'demo_admission' ? 'demo_admission' : 'operation',
     } : null;
-    const arrived = row.destinationKey === routeDestinationKey(row) ? row.arrivedAt ?? null : null;
+    const arrived = normalizeDestinationKey(row.destinationKey) === routeDestinationKey(row) ? row.arrivedAt ?? null : null;
     const readyForExit = !!row.containerConfirmedAt && row.bookingStatus === 'completed';
     const phase = row.gateOutAt ? 'exited' : readyForExit ? 'ready_for_gate_out' : arrived ? 'at_yard' : 'to_yard';
     const position = currentNodeId ?? row.currentNodeId ?? undefined;
     if (readyForExit || row.gateOutAt) {
-      const pickupRoute = !position && result.target ? await this.navigation.create(row, result.target) : null;
       const exitTarget: RouteTarget | null = row.exitGateCode ? {
         type: 'area', location: row.exitGateCode, slotId: null, block: null, zone: null,
         bay: null, row: null, tier: null, source: 'gate',
       } : null;
-      result.navigation = await this.navigation.create(row, exitTarget, position ?? pickupRoute?.destinationNode?.id);
-      if (row.gateOutAt && result.navigation.destinationNode) {
-        result.navigation = await this.navigation.create(row, exitTarget, result.navigation.destinationNode.id);
-        result.navigation.message = 'Xe đã được cổng xác nhận ra khỏi bãi.';
+      if (row.gateOutAt) {
+        result.navigation = await this.navigation.create(row, exitTarget, undefined, true);
+        if (result.navigation.destinationNode) result.navigation.message = 'Xe đã được cổng xác nhận ra khỏi bãi.';
+      } else {
+        const pickupRoute = !position && result.target ? await this.navigation.create(row, result.target) : null;
+        result.navigation = await this.navigation.create(row, exitTarget, position ?? pickupRoute?.destinationNode?.id);
       }
       result.target = exitTarget;
     } else result.navigation = await this.navigation.create(row, result.target, position);
@@ -132,6 +135,7 @@ export class DriverRouteService {
       canArrive: phase === 'to_yard' && result.navigation.status === 'available',
       canConfirmContainer: phase === 'at_yard' && !!row.yardCompletedAt && !row.containerConfirmedAt,
       exitGateCode: row.exitGateCode ?? null,
+      vehicleDwell: row.vehicleDwell ?? null,
     };
     return result;
   }

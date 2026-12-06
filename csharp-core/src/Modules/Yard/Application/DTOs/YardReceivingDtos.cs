@@ -29,7 +29,7 @@ public class CreateYardReceiptDto
     public string Condition { get; set; } = "Good"; // Good, Damaged, SealBroken
     public string? Notes { get; set; }
     public string YardBlockCode { get; set; } = "A01";
-    public string LocationCoordinate { get; set; } = "A01-05-02-3";
+    public string LocationCoordinate { get; set; } = "A01.05.02.3";
     public string InspectorName { get; set; } = "Nguyễn Văn Bãi";
 }
 

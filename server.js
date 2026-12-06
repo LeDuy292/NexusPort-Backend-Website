@@ -9,6 +9,7 @@ const { connectDB, syncDB } = require('./src/config/database');
 const { port, nodeEnv } = require('./src/config/env');
 const { initSocket } = require('./src/config/socket');
 const { startDispatchRealtime } = require('./src/modules/booking-dispatch/dispatch.realtime');
+const { startDamageSlaWorker, stopDamageSlaWorker } = require('./src/modules/damage-inspection/damageSla.worker');
 
 // Preload tất cả models để Sequelize nhận diện khi syncDB
 require('./src/models/User');
@@ -34,7 +35,11 @@ async function startServer() {
     const server = http.createServer(app);
     initSocket(server);
     const stopDispatchRealtime = startDispatchRealtime();
-    server.on('close', stopDispatchRealtime);
+    startDamageSlaWorker(60000);
+    server.on('close', () => {
+      stopDispatchRealtime();
+      stopDamageSlaWorker();
+    });
 
     // Hạn xác nhận Arrival Notice: quá hạn thì giữ nguyên thông tin và ghi lại trong hồ sơ
     const importDeadlineTimer = setInterval(() => {
