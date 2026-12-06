@@ -45,9 +45,7 @@ const NEXT_STATUS_MAP = {
   'Gate In':            'In Transit',
   'In Transit':         'Arrived at Yard',
   'Arrived at Yard':    'Container Delivered',
-  'Container Delivered':'Gate Out Completed',
-  'Gate Out Completed': 'Vehicle Returned',
-  'Vehicle Returned':   'Completed',
+  'Container Delivered':'Completed',
 };
 
 /**
