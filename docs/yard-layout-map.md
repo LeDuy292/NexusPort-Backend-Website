@@ -15,7 +15,14 @@ The source is in the sibling frontend checkout:
 Run the exporter from the frontend checkout after changing the design. Ship all
 three repositories with matching versions. The backend consumes
 `node-core/src/shared/yard/tien-sa-plan.json` through `tien-sa-map.ts`. Clients only
-draw an assigned route when its `terminalPlan.version` matches their local design.
+draw coordinates directly when `terminalPlan.version` matches their local design.
+For an older `tien-sa-simple-*` response, web/app rebuild the display route on
+the exported current graph, using the assigned block/bay or handover and an
+origin node that still exists. They never scale old coordinates. Expired maps,
+unknown origins and restrictions/congestion on an older graph require an updated
+server route. This display adaptation does not change arrival or booking records.
+The exporter also generates `routeGraph.json` and the mobile route resolver;
+edit the resolver in the frontend and run the exporter to keep both clients aligned.
 
 The design has 32 blocks in seven sectors; D01/D02 are the proposed reefer area.
 This is an application design choice, not a confirmed official Tiên Sa reefer location.
