@@ -1,7 +1,7 @@
 'use strict';
 
 const { Router } = require('express');
-const { authenticate } = require('../../middleware/auth.middleware');
+const { authenticate } = require('../../middlewares/authenticate');
 const svc = require('./docCheck.service');
 
 const router = Router();
