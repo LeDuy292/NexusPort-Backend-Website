@@ -4,6 +4,7 @@ const { Op } = require('sequelize');
 const { sequelize } = require('../../config/database');
 const { TransportTrip, TransportTripHistory, NEXT_STATUS_MAP, TRIP_STATUS_ORDER } = require('../../models/TransportTrip');
 const { emitTripStatusUpdated, emitTripAssigned } = require('../../config/socket');
+const { normalizeYardPosition } = require('../../utils/yard-position');
 
 /**
  * Tạo lịch sử khi thay đổi trạng thái chuyến.
@@ -344,7 +345,7 @@ async function createTrip(data) {
     gate_in_code: data.gateInCode || null,
     gate_out_code: data.gateOutCode || null,
     yard_block: data.yardBlock || null,
-    yard_slot: data.yardSlot || null,
+    yard_slot: normalizeYardPosition(data.yardSlot) || null,
     yard_zone: data.yardZone || null,
     yard_instructions: data.yardInstructions || (data.yardBlock ? `Vào Cổng ${data.gateInCode || 'A1'} ➔ Rẽ theo làn xe tải ➔ Đến ${data.yardBlock} ➔ Đỗ đúng vị trí ô ${data.yardSlot || ''}` : null),
     yard_name: data.yardName || (data.yardBlock ? `Bãi Container Cảng Tiên Sa - ${data.yardBlock}` : 'Bãi Container Cảng Tiên Sa'),
@@ -500,11 +501,11 @@ async function getYardNavigation(tripId, driverId, userRole = null) {
       name: yardName,
       address: yardAddress,
       block: trip.yard_block || null,
-      slot: trip.yard_slot || null,
+      slot: normalizeYardPosition(trip.yard_slot) || null,
       zone: trip.yard_zone || 'Bãi hàng Tiên Sa',
       gateInCode: trip.gate_in_code || 'GATE-A1',
       gateOutCode: trip.gate_out_code || null,
-      instructions: trip.yard_instructions || (trip.yard_block ? `Vào Cổng ${trip.gate_in_code || 'GATE-A1'} ➔ Rẽ theo làn xe tải ➔ Đến ${trip.yard_block} ➔ Đỗ đúng vị trí ô ${trip.yard_slot || ''}` : null),
+      instructions: trip.yard_instructions || (trip.yard_block ? `Vào Cổng ${trip.gate_in_code || 'GATE-A1'} ➔ Rẽ theo làn xe tải ➔ Đến ${trip.yard_block} ➔ Đỗ đúng vị trí ô ${normalizeYardPosition(trip.yard_slot) || ''}` : null),
       coordinates: {
         lat,
         lng,
@@ -592,6 +593,7 @@ async function advanceStatus(tripId, driverId, requiredStatus, newStatus, timeFi
  * Format trip object trả về client.
  */
 function formatTrip(trip) {
+  const yardSlot = normalizeYardPosition(trip.yard_slot);
   const BLOCK_COORDINATES = {
     'Block A': { lat: 16.1265, lng: 108.2225 },
     'Block B': { lat: 16.1272, lng: 108.2238 },
@@ -621,9 +623,9 @@ function formatTrip(trip) {
     gateInCode: trip.gate_in_code,
     gateOutCode: trip.gate_out_code,
     yardBlock: trip.yard_block,
-    yardSlot: trip.yard_slot,
+    yardSlot,
     yardZone: trip.yard_zone,
-    yardInstructions: trip.yard_instructions || (trip.yard_block ? `Vào Cổng ${trip.gate_in_code || 'A1'} ➔ Rẽ theo làn xe tải ➔ Đến ${trip.yard_block} ➔ Đỗ đúng vị trí ô ${trip.yard_slot || ''}` : null),
+    yardInstructions: trip.yard_instructions || (trip.yard_block ? `Vào Cổng ${trip.gate_in_code || 'A1'} ➔ Rẽ theo làn xe tải ➔ Đến ${trip.yard_block} ➔ Đỗ đúng vị trí ô ${yardSlot || ''}` : null),
     yardName: trip.yard_name || (trip.yard_block ? `Bãi Container Cảng Tiên Sa - ${trip.yard_block}` : 'Bãi Container Cảng Tiên Sa'),
     yardAddress: trip.yard_address || 'Số 01 Yết Kiêu, Phường Thọ Quang, Quận Sơn Trà, TP. Đà Nẵng',
     yardCoordinates: { lat, lng },
@@ -660,11 +662,11 @@ function formatTrip(trip) {
         name: trip.yard_name || (trip.yard_block ? `Bãi Container Cảng Tiên Sa - ${trip.yard_block}` : 'Bãi Container Cảng Tiên Sa'),
         address: trip.yard_address || 'Số 01 Yết Kiêu, Phường Thọ Quang, Quận Sơn Trà, TP. Đà Nẵng',
         block: trip.yard_block,
-        slot: trip.yard_slot,
+        slot: yardSlot,
         zone: trip.yard_zone,
         gateInCode: trip.gate_in_code,
         gateOutCode: trip.gate_out_code,
-        instructions: trip.yard_instructions || (trip.yard_block ? `Vào Cổng ${trip.gate_in_code || 'A1'} ➔ Rẽ theo làn xe tải ➔ Đến ${trip.yard_block} ➔ Đỗ đúng vị trí ô ${trip.yard_slot || ''}` : null),
+        instructions: trip.yard_instructions || (trip.yard_block ? `Vào Cổng ${trip.gate_in_code || 'A1'} ➔ Rẽ theo làn xe tải ➔ Đến ${trip.yard_block} ➔ Đỗ đúng vị trí ô ${yardSlot || ''}` : null),
         coordinates: { lat, lng },
         mapUrl: `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`,
       },

@@ -45,8 +45,7 @@ describe('NXP-114 Smart Route', () => {
     expect(route.waypoints.map(point => point.id)).toEqual(['gate', 'direct', 'block']);
     expect(route.distanceMeters).toBe(150);
     expect(route.estimatedSeconds).toBe(20);
-    expect(route.directions.at(-1)).toContain('Bay 5, Row 2');
-    expect(route.directions.at(-1)).toContain('Tier 3');
+    expect(route.directions.at(-1)).toBe('Đến vị trí A01.05.02.3.');
   });
 
   it.each(['restriction', 'congestion'])('chooses a bypass for %s', async condition => {

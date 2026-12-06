@@ -265,7 +265,7 @@ public class YardTaskService : IYardTaskService
         // Task Status: In_Progress -> Completed
         task.Status = "Completed";
         task.EndTime = DateTime.UtcNow;
-        task.CompletedLocation = !string.IsNullOrWhiteSpace(dto.CompletedLocation) ? dto.CompletedLocation : task.ToLocation;
+        task.CompletedLocation = YardPosition.Normalize(!string.IsNullOrWhiteSpace(dto.CompletedLocation) ? dto.CompletedLocation : task.ToLocation);
         if (!string.IsNullOrWhiteSpace(dto.Notes))
         {
             task.Notes = string.IsNullOrWhiteSpace(task.Notes) ? dto.Notes : $"{task.Notes} | {dto.Notes}";
@@ -469,7 +469,7 @@ public class YardTaskService : IYardTaskService
                 dto.YardBlockCode ?? "A01",
                 "Unload",
                 "GATE-IN",
-                dto.LocationCoordinate ?? "A01-05-02-3",
+                dto.LocationCoordinate ?? "A01.05.02.3",
                 "High",
                 "Assigned",
                 snapshot.TypeCode,
@@ -490,7 +490,7 @@ public class YardTaskService : IYardTaskService
         task.Condition = dto.Condition;
         if (!string.IsNullOrWhiteSpace(dto.LocationCoordinate))
         {
-            task.ToLocation = dto.LocationCoordinate;
+            task.ToLocation = YardPosition.Normalize(dto.LocationCoordinate);
         }
         if (!string.IsNullOrWhiteSpace(dto.YardBlockCode))
         {
@@ -512,7 +512,7 @@ public class YardTaskService : IYardTaskService
             ReceivedBy = task.ReceivedBy,
             InspectorName = string.IsNullOrWhiteSpace(dto.InspectorName) ? "Nhân viên Bãi" : dto.InspectorName,
             YardBlockCode = task.BlockCode,
-            LocationCoordinate = task.ToLocation ?? "A01-05-02-3"
+            LocationCoordinate = YardPosition.Normalize(task.ToLocation) ?? "A01.05.02.3"
         };
         receipt.PhotoUrls = System.Text.Json.JsonSerializer.Serialize(await UploadReceiptPhotosAsync(dto.PhotoImages, cleanContainerNo, cancellationToken));
         await _context.Set<YardReceipt>().AddAsync(receipt, cancellationToken);
@@ -637,7 +637,7 @@ public class YardTaskService : IYardTaskService
             if (currentPosition?.Slot != null)
             {
                 var blockCode = currentPosition.Slot.Block?.Code ?? "A01";
-                fromLocation = $"{blockCode}-{currentPosition.Slot.Bay:D2}-{currentPosition.Slot.Row:D2}-{currentPosition.Slot.Tier}";
+                fromLocation = YardPosition.Format(blockCode, currentPosition.Slot.Bay, currentPosition.Slot.Row, currentPosition.Slot.Tier);
                 if (string.IsNullOrWhiteSpace(sourceBlock))
                 {
                     sourceBlock = blockCode;
@@ -647,7 +647,7 @@ public class YardTaskService : IYardTaskService
 
         if (string.IsNullOrWhiteSpace(fromLocation))
         {
-            fromLocation = "A01-01-01-1";
+            fromLocation = "A01.01.01.1";
             sourceBlock = "A01";
         }
 
@@ -793,7 +793,7 @@ public class YardTaskService : IYardTaskService
         if (bay <= 0 || row <= 0 || tier <= 0)
         {
             response.IsValid = false;
-            response.Message = "Định dạng tọa độ bãi không hợp lệ (Mẫu: Block-Bay-Row-Tier, ví dụ: B02-04-01-2).";
+            response.Message = "Định dạng tọa độ bãi không hợp lệ (Mẫu: Block.Bay.Row.Tier, ví dụ: B02.04.01.2).";
             return response;
         }
 
@@ -1074,8 +1074,8 @@ public class YardTaskService : IYardTaskService
                         bCode = $"{bCode}01";
                     }
                     var formattedLoc = !string.IsNullOrEmpty(bCode) && bBay > 0 && bRow > 0 && bTier > 0
-                        ? $"{bCode}-{bBay:D2}-{bRow:D2}-{bTier}"
-                        : (rawLoc ?? "A01-01-01-1");
+                        ? YardPosition.Format(bCode, bBay, bRow, bTier)
+                        : (rawLoc ?? "A01.01.01.1");
 
                     // Nếu địa chỉ còn chứa ký tự không chuẩn (ví dụ "Cầu Tàu"), chuyển về block bãi hợp lệ
                     if (formattedLoc.Contains("Cầu") || formattedLoc.Contains("Tàu") || formattedLoc.Length < 7)
@@ -1148,11 +1148,12 @@ public class YardTaskService : IYardTaskService
 
     private static (string BlockCode, int Bay, int Row, int Tier) ParseSlotLocation(string location)
     {
+        if (YardPosition.Parse(location) is { } position) return position;
         if (string.IsNullOrWhiteSpace(location))
             return (string.Empty, 0, 0, 0);
 
         // Formats supported: "A01-03-02-1", "A-03-12-2", "B02-04-01-2", "A01-3-2-1"
-        var parts = location.Split(new[] { '-', '_', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        var parts = location.Split(new[] { '.', '-', '_', ' ' }, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length >= 4)
         {
             string block = parts[0].Trim().ToUpperInvariant();
@@ -1187,16 +1188,8 @@ public class YardTaskService : IYardTaskService
             duration = (int)Math.Max(0, (end - t.StartTime.Value).TotalMinutes);
         }
 
-        string sourceBlock = t.BlockCode;
-        string targetBlock = t.BlockCode;
-        if (!string.IsNullOrWhiteSpace(t.FromLocation) && t.FromLocation.Contains("-"))
-        {
-            sourceBlock = t.FromLocation.Split('-')[0];
-        }
-        if (!string.IsNullOrWhiteSpace(t.ToLocation) && t.ToLocation.Contains("-"))
-        {
-            targetBlock = t.ToLocation.Split('-')[0];
-        }
+        string sourceBlock = YardPosition.Parse(t.FromLocation)?.Block ?? t.BlockCode;
+        string targetBlock = YardPosition.Parse(t.ToLocation)?.Block ?? t.BlockCode;
 
         return new YardTaskDto
         {
@@ -1211,8 +1204,8 @@ public class YardTaskService : IYardTaskService
             VehiclePlate = t.VehiclePlate,
             DriverId = t.DriverId,
             DriverName = t.DriverName,
-            FromLocation = t.FromLocation,
-            ToLocation = t.ToLocation,
+            FromLocation = YardPosition.Normalize(t.FromLocation),
+            ToLocation = YardPosition.Normalize(t.ToLocation),
             BlockCode = t.BlockCode,
             EquipmentId = t.EquipmentId,
             EquipmentCode = t.EquipmentCode,
@@ -1231,7 +1224,7 @@ public class YardTaskService : IYardTaskService
             Condition = t.Condition,
             ReceivedAt = t.ReceivedAt,
             ReceivedBy = t.ReceivedBy,
-            CompletedLocation = t.CompletedLocation,
+            CompletedLocation = YardPosition.Normalize(t.CompletedLocation),
             InternalFee = t.InternalFee,
             ShiftingReason = t.ShiftingReason,
             DurationMinutes = duration,

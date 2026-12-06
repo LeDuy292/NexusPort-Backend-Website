@@ -233,7 +233,7 @@ public class PreparationService : IPreparationService
         else
         {
             result.IsInYard = true;
-            result.CurrentPosition = $"{pos.Slot.Block?.Code ?? "BÃI"}-{pos.Slot.Bay:D2}-{pos.Slot.Row:D2}-{pos.Slot.Tier}";
+            result.CurrentPosition = $"{pos.Slot.Block?.Code ?? "BÃI"}.{pos.Slot.Bay:D2}.{pos.Slot.Row:D2}.{pos.Slot.Tier}";
             result.StackTier = pos.Slot.Tier;
             result.DynamicLeadTimeMinutes = _planner.CalculateDynamicLeadTime(pos.Slot.Tier);
             result.CheckLogs.Add($"✅ Đã hạ bãi tại vị trí {result.CurrentPosition} (Tầng {result.StackTier}, Lead time chuẩn bị: {result.DynamicLeadTimeMinutes} phút).");
@@ -534,9 +534,9 @@ public class PreparationService : IPreparationService
                 Id = m.Id,
                 ContainerNo = m.ContainerNo,
                 FromSlotId = m.FromSlotId,
-                FromSlotLocation = fromSlot != null ? $"{fromSlot.Block?.Code}-{fromSlot.Bay:D2}-{fromSlot.Row:D2}-{fromSlot.Tier}" : "N/A",
+                FromSlotLocation = fromSlot != null ? $"{fromSlot.Block?.Code}.{fromSlot.Bay:D2}.{fromSlot.Row:D2}.{fromSlot.Tier}" : "N/A",
                 ToSlotId = m.ToSlotId,
-                ToSlotLocation = toSlot != null ? $"{toSlot.Block?.Code}-{toSlot.Bay:D2}-{toSlot.Row:D2}-{toSlot.Tier}" : "N/A",
+                ToSlotLocation = toSlot != null ? $"{toSlot.Block?.Code}.{toSlot.Bay:D2}.{toSlot.Row:D2}.{toSlot.Tier}" : "N/A",
                 MovedBy = m.MovedBy,
                 EquipmentId = m.EquipmentId,
                 MovedAt = m.MovedAt,
@@ -1055,8 +1055,8 @@ public class PreparationService : IPreparationService
         var pos = await GetCurrentContainerPositionAsync(wo.ContainerNo, cancellationToken);
         if (pos == null || pos.SlotId != wo.FromSlotId)
         {
-            var actualLocation = pos?.Slot != null ? $"{pos.Slot.Block?.Code}-{pos.Slot.Bay:D2}-{pos.Slot.Row:D2}-{pos.Slot.Tier}" : "Không rõ";
-            var expectedLocation = wo.FromSlot != null ? $"{wo.FromSlot.Block?.Code}-{wo.FromSlot.Bay:D2}-{wo.FromSlot.Row:D2}-{wo.FromSlot.Tier}" : "N/A";
+            var actualLocation = pos?.Slot != null ? $"{pos.Slot.Block?.Code}.{pos.Slot.Bay:D2}.{pos.Slot.Row:D2}.{pos.Slot.Tier}" : "Không rõ";
+            var expectedLocation = wo.FromSlot != null ? $"{wo.FromSlot.Block?.Code}.{wo.FromSlot.Bay:D2}.{wo.FromSlot.Row:D2}.{wo.FromSlot.Tier}" : "N/A";
 
             var exception = new ExceptionItem(
                 category: "ContainerPositionMismatch",
@@ -1137,7 +1137,7 @@ public class PreparationService : IPreparationService
                 throw new ConflictException("Đổi ô đích thực tế bắt buộc phải ghi rõ lý do.");
 
             if (!targetSlot.IsAvailable() && targetSlot.Id != wo.FromSlotId)
-                throw new ConflictException($"Ô thực tế {targetSlot.Block?.Code}-{targetSlot.Bay:D2}-{targetSlot.Row:D2}-{targetSlot.Tier} không trống!");
+                throw new ConflictException($"Ô thực tế {targetSlot.Block?.Code}.{targetSlot.Bay:D2}.{targetSlot.Row:D2}.{targetSlot.Tier} không trống!");
 
             // Kiểm tra có bị lệnh khác giữ chỗ không
             var isReservedByOther = await _db.Set<SlotReservation>()
@@ -1145,7 +1145,7 @@ public class PreparationService : IPreparationService
             if (isReservedByOther)
                 throw new ConflictException("Ô đích thực tế đang bị giữ chỗ bởi lệnh làm hàng khác.");
 
-            wo.SelectionReason += $" | Thay đổi sang {targetSlot.Block?.Code}-{targetSlot.Bay:D2}-{targetSlot.Row:D2}-{targetSlot.Tier}: {dto.ChangeSlotReason}";
+            wo.SelectionReason += $" | Thay đổi sang {targetSlot.Block?.Code}.{targetSlot.Bay:D2}.{targetSlot.Row:D2}.{targetSlot.Tier}: {dto.ChangeSlotReason}";
         }
 
         // 3. Cập nhật vị trí Container (ContainerPosition)
@@ -1620,8 +1620,8 @@ public class PreparationService : IPreparationService
 
     private WorkOrderDto MapWorkOrderToDto(PreparationWorkOrder w)
     {
-        var fromLoc = w.FromSlot != null ? $"{w.FromSlot.Block?.Code ?? "N/A"}-{w.FromSlot.Bay:D2}-{w.FromSlot.Row:D2}-{w.FromSlot.Tier}" : w.FromSlotId.ToString();
-        var toLoc = w.ToSlot != null ? $"{w.ToSlot.Block?.Code ?? "N/A"}-{w.ToSlot.Bay:D2}-{w.ToSlot.Row:D2}-{w.ToSlot.Tier}" : w.ToSlotId.ToString();
+        var fromLoc = w.FromSlot != null ? $"{w.FromSlot.Block?.Code ?? "N/A"}.{w.FromSlot.Bay:D2}.{w.FromSlot.Row:D2}.{w.FromSlot.Tier}" : w.FromSlotId.ToString();
+        var toLoc = w.ToSlot != null ? $"{w.ToSlot.Block?.Code ?? "N/A"}.{w.ToSlot.Bay:D2}.{w.ToSlot.Row:D2}.{w.ToSlot.Tier}" : w.ToSlotId.ToString();
 
         return new WorkOrderDto
         {

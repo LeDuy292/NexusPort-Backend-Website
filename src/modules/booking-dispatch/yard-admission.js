@@ -10,7 +10,26 @@ const capacity = () => {
   const value = Number(process.env.YARD_VEHICLE_CAPACITY || DEFAULT_CAPACITY);
   return Number.isInteger(value) && value > 0 && value <= 1000 ? value : DEFAULT_CAPACITY;
 };
-const automatic = () => process.env.YARD_AUTO_ADMISSION !== 'false';
+const defaultAutomatic = () => process.env.YARD_AUTO_ADMISSION !== 'false';
+const automaticSql = '(SELECT automatic FROM yard_admission_control)';
+
+async function automaticEnabled(transaction) {
+  const [settings] = await read(`SELECT ${automaticSql} AS automatic`, {}, transaction);
+  return settings.automatic ?? defaultAutomatic();
+}
+
+async function setAutomatic(automatic, userId) {
+  if (typeof automatic !== 'boolean') throw fail('Trạng thái điều phối không hợp lệ.', 422);
+  return sequelize.transaction(async transaction => {
+    await lock(transaction);
+    const [settings] = await read(`INSERT INTO yard_admission_control(automatic,updated_by)
+      VALUES(:automatic,:userId)
+      ON CONFLICT(singleton) DO UPDATE SET automatic=EXCLUDED.automatic,
+        updated_by=EXCLUDED.updated_by,updated_at=now()
+      RETURNING automatic`, { automatic, userId }, transaction);
+    return settings;
+  });
+}
 // A booking occupies one place throughout invitation -> passage -> Gate Out.
 // The UNION also prevents a consumed invitation being counted a second time.
 const occupancySql = `WITH inside AS (
@@ -22,10 +41,11 @@ const occupancySql = `WITH inside AS (
   WHERE e.status IN ('pending_ack','active') AND e.valid_until>now() AND b.status::text IN ('approved','ready')
 ), occupied AS (SELECT booking_id FROM inside UNION SELECT booking_id FROM reserved)
 SELECT (SELECT count(*)::int FROM inside) AS inside,
-  (SELECT count(*)::int FROM occupied) AS occupied`;
+  (SELECT count(*)::int FROM occupied) AS occupied, ${automaticSql} AS automatic`;
 function yardSnapshot(counts) {
   const limit = capacity(), inside = Number(counts.inside), occupied = Number(counts.occupied);
-  return { capacity: limit, inside, reserved: occupied - inside, available: Math.max(0, limit - occupied), automatic: automatic() };
+  return { capacity: limit, inside, reserved: occupied - inside, available: Math.max(0, limit - occupied),
+    automatic: counts.automatic ?? defaultAutomatic() };
 }
 async function snapshot(transaction) {
   const [counts] = await read(occupancySql, {}, transaction);
@@ -89,7 +109,7 @@ async function assignDestination(bookingId, transaction) {
   return true;
 }
 async function runAutoAdmission() {
-  if (!automatic()) return;
+  if (!await automaticEnabled()) return;
   // Repair missing demo directions for trips already inside, without inventing
   // arrival/handover events. Real Yard destinations always take precedence.
   const inside = await read(`SELECT DISTINCT g.booking_id FROM gate_transactions g JOIN bookings b ON b.id=g.booking_id
@@ -114,7 +134,9 @@ async function runAutoAdmission() {
   for (const item of candidates) {
     try { await act(null, 'Dispatcher', item.id, 'call', { expectedVersion: item.version, note: 'Bãi còn sức chứa. Xác nhận nhận lệnh để tới cổng vào; sau Gate In, đi theo điểm giao nhận trên app.' }); }
     catch (error) { if (error.statusCode !== 409) throw error; }
-    if (!(await snapshot()).available) break;
+    const yard = await snapshot();
+    if (!yard.automatic || !yard.available) break;
   }
 }
-module.exports = { snapshot, yardSnapshot, lock, requireSpace, assignDestination, runAutoAdmission, occupancySql };
+module.exports = { snapshot, yardSnapshot, lock, requireSpace, assignDestination, runAutoAdmission, occupancySql,
+  automaticEnabled, setAutomatic };

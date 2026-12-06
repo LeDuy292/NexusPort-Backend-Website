@@ -5,6 +5,7 @@ const { BOOKING_FIELDS } = require('../driver-bookings/driver-bookings.service')
 const { POLICY, fail, activeBooking, decorate, checkArrival, checkCall, expectedVersion } = require('./dispatch.policy');
 const { getNewManifestAppointment } = require('./manifest-appointment');
 const admission = require('./yard-admission');
+const { normalizeYardPosition } = require('../../utils/yard-position');
 const query = (sql, replacements = {}, transaction) => sequelize.query(sql, { replacements, transaction, type: QueryTypes.SELECT });
 
 const DEFAULT_CARRIER_ID = 'c1010101-0000-0000-0000-000000000001';
@@ -35,6 +36,8 @@ async function syncSingleManifestBooking(gb, context) {
     String(gb.paymentStatus || '').toLowerCase() === 'paid';
   if (!isEligible || !driverRaw) return;
 
+  let createdDriver;
+  let createdTruck;
   await sequelize.transaction({ logging: false }, async transaction => {
     const tQuery = (sql, replacements = {}) => query(sql, replacements, transaction);
 
@@ -50,8 +53,10 @@ async function syncSingleManifestBooking(gb, context) {
     if (!existing && !newAppointment) {
       const fallbackStartStr = gb.vesselEta || (gb.etaDate ? `${gb.etaDate}T08:30:00+07:00` : null);
       const parsedFallback = fallbackStartStr ? Date.parse(String(fallbackStartStr).trim().replace(' ', 'T')) : NaN;
-      const startDate = Number.isFinite(parsedFallback) ? new Date(parsedFallback) : new Date();
-      newAppointment = { start: startDate, end: new Date(startDate.getTime() + 90 * 60000) };
+      const fallbackEnd = parsedFallback + 90 * 60000;
+      // Replaying a manifest must not create missed trips from stale or missing vessel ETAs.
+      if (!Number.isFinite(fallbackEnd) || fallbackEnd <= Date.now()) return;
+      newAppointment = { start: new Date(parsedFallback), end: new Date(fallbackEnd) };
     }
     const startMs = existing ? new Date(existing.appointment_start).getTime() : newAppointment.start.getTime();
 
@@ -81,7 +86,7 @@ async function syncSingleManifestBooking(gb, context) {
         }
       );
       driver = insertedDriver;
-      drivers.push(driver);
+      createdDriver = driver;
     }
 
     const truckSnapId = gb.vehicleSnapshot?.id || gb.vehicleId || null;
@@ -101,7 +106,7 @@ async function syncSingleManifestBooking(gb, context) {
         }
       );
       truck = insertedTruck;
-      trucks.push(truck);
+      createdTruck = truck;
     }
 
     const carrierId = driver.carrier_id || truck.carrier_id || fallbackCarrierId;
@@ -141,7 +146,7 @@ async function syncSingleManifestBooking(gb, context) {
       ? 'ready'
       : 'approved';
     const gateType = bookingType === 'pickup' ? 'GateOut' : 'GateIn';
-    const description = gb.autoYardSlot?.slotName || gb.yardSlot || null;
+    const description = normalizeYardPosition(gb.autoYardSlot?.posCode || gb.autoYardSlot?.slotName || gb.yardSlot) || null;
 
     let bookingId = existing?.id || null;
     if (!existing) {
@@ -299,7 +304,11 @@ async function syncSingleManifestBooking(gb, context) {
       }
     }
 
+    // Validate after linking containers, so constraint failures roll back before COMMIT.
+    await tQuery('SET CONSTRAINTS ALL IMMEDIATE');
   });
+  if (createdDriver) drivers.push(createdDriver);
+  if (createdTruck) trucks.push(createdTruck);
 }
 
 function extractEportRegistrationTrips(regRows) {
@@ -511,7 +520,12 @@ async function syncManifestGateBookings() {
 async function act(userId, role, bookingId, action, input = {}) {
   const version = expectedVersion(input.expectedVersion);
   return sequelize.transaction(async transaction => {
-    if (action === 'call') await admission.lock(transaction);
+    if (action === 'call') {
+      await admission.lock(transaction);
+      if (userId === null && !await admission.automaticEnabled(transaction)) {
+        throw fail('Điều phối tự động đang tạm dừng.');
+      }
+    }
     // Serialize by booking and fleet driver, including concurrent dispatchers.
     const rows = await query(`SELECT b.id,d.user_id AS "userId" FROM bookings b
       JOIN drivers d ON d.id=b.driver_id WHERE b.id=:bookingId `
