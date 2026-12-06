@@ -303,4 +303,4 @@ function startScheduler(intervalMs = 20000) {
   return timer;
 }
 
-module.exports = { ensureTable, syncCharges, listCharges, createPayment, syncPayment, unpaidForContainer, startScheduler, feeFor };
+module.exports = { ensureTable, syncCharges, listCharges, createPayment, syncPayment, unpaidForContainer, startScheduler, feeFor, payosConfig, payosReady, payosCall };
