@@ -215,6 +215,24 @@ public sealed partial class ServiceDraftService(AppDbContext db, ICurrentUser us
         catch { }
     }
 
+    /// <summary>
+    /// Hàng nhập đăng ký theo e-D/O còn hạn của công ty: không cần container đã dỡ hay đã vào bãi.
+    /// Mỗi container trên e-D/O là một "lượt" có mã ổn định md5(số e-D/O|số container) để bản nháp ghi nhớ.
+    /// e-D/O bị giữ, đã hủy hoặc hết hạn không được liệt kê.
+    /// </summary>
+    private const string ImportEdoLinesCte = """
+        WITH l AS (
+            SELECT md5(upper(o.do_number)||'|'||upper(trim(elem->>'containerNumber')))::uuid AS line_id,
+                   o.do_number,o.bl_number,o.vessel_name AS do_vessel,o.voyage_no AS do_voyage,o.valid_until,o.issued_date,
+                   o.empty_return_depot,upper(trim(elem->>'containerNumber')) AS container_no,
+                   elem->>'isoType' AS iso_type,elem->>'sealNumber' AS seal_no
+            FROM delivery_orders o
+            CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o.containers)='array' THEN o.containers ELSE '[]'::jsonb END) elem
+            WHERE o.consignee_company_id=@p0 AND o.status='RELEASED' AND o.valid_until>=now()
+              AND NULLIF(trim(elem->>'containerNumber'),'') IS NOT NULL
+        )
+        """;
+
     public async Task<object> Sources(string flow, string? search, CancellationToken ct)
     {
         var company = await Company(ct);
@@ -225,50 +243,34 @@ public sealed partial class ServiceDraftService(AppDbContext db, ICurrentUser us
             List<JsonObject> edoRows = [];
             try
             {
-                edoRows = await Rows("""
-                    SELECT v.id,
-                        COALESCE(eo.do_number, NULLIF(v.visit_reference,''), 'EDO-' || c.container_no) AS "referenceNumber",
-                        (eo.do_number IS NOT NULL) AS "isRealEdo",
-                        COALESCE(NULLIF(v.bl_booking_no,''), 'BL-' || c.container_no) AS "blNumber",
-                        COALESCE(v.source_reference, '') AS "bookingNumber",
-                        COALESCE(
-                            (SELECT bl.vessel_name FROM bills_of_lading bl WHERE upper(bl.bl_number)=upper(v.bl_booking_no) AND NULLIF(trim(bl.vessel_name),'') IS NOT NULL ORDER BY bl.created_at DESC LIMIT 1),
-                            (SELECT vs.name FROM vessel_calls vc JOIN vessels vs ON vs.id=vc.vessel_id WHERE vc.id=COALESCE(v.vessel_call_id, c.vessel_call_id) LIMIT 1),
-                            'Tàu nhập khẩu'
-                        )::text AS "vesselName",
-                        COALESCE(
-                            (SELECT bl.voyage_number FROM bills_of_lading bl WHERE upper(bl.bl_number)=upper(v.bl_booking_no) AND NULLIF(trim(bl.voyage_number),'') IS NOT NULL ORDER BY bl.created_at DESC LIMIT 1),
-                            (SELECT vc.call_code FROM vessel_calls vc WHERE vc.id=COALESCE(v.vessel_call_id, c.vessel_call_id) LIMIT 1),
-                            '—'
-                        )::text AS "voyageNumber",
-                        COALESCE((SELECT sh.eta FROM import_shipments sh WHERE upper(sh.bl_number)=upper(v.bl_booking_no) ORDER BY sh.created_at DESC LIMIT 1), v.started_at) AS "eta",
-                        COALESCE(to_char(eo.valid_until AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD'), to_char(v.valid_to AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD'), to_char((now() + interval '14 days') AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD')) AS "validUntil",
-                        'Cảng Tiên Sa - Đà Nẵng'::text AS "emptyReturnDepot",
-                        c.container_no AS "containerNumber",
-                        (SELECT ct.code FROM container_types ct WHERE ct.id=c.container_type_id) AS "typeCode",
-                        COALESCE(NULLIF(d.seal_number,''), NULLIF(c.seal_no,'')) AS "sealNumber",
-                        COALESCE(d.gross_weight_kg, c.gross_weight_kg) AS "grossWeightKg",
+                edoRows = await Rows(ImportEdoLinesCte + """
+                    SELECT l.line_id AS id,
+                        l.do_number AS "referenceNumber",
+                        true AS "isRealEdo",
+                        l.bl_number AS "blNumber",
+                        ''::text AS "bookingNumber",
+                        COALESCE(NULLIF(trim(l.do_vessel),''),
+                            (SELECT bl.vessel_name FROM bills_of_lading bl WHERE upper(bl.bl_number)=upper(l.bl_number) AND NULLIF(trim(bl.vessel_name),'') IS NOT NULL ORDER BY bl.created_at DESC LIMIT 1),
+                            'Tàu nhập khẩu')::text AS "vesselName",
+                        COALESCE(NULLIF(trim(l.do_voyage),''),
+                            (SELECT bl.voyage_number FROM bills_of_lading bl WHERE upper(bl.bl_number)=upper(l.bl_number) AND NULLIF(trim(bl.voyage_number),'') IS NOT NULL ORDER BY bl.created_at DESC LIMIT 1),
+                            '—')::text AS "voyageNumber",
+                        COALESCE((SELECT sh.eta FROM import_shipments sh WHERE upper(sh.bl_number)=upper(l.bl_number) ORDER BY sh.created_at DESC LIMIT 1), l.issued_date) AS "eta",
+                        to_char(l.valid_until AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') AS "validUntil",
+                        COALESCE(NULLIF(trim(l.empty_return_depot),''), 'Cảng Tiên Sa - Đà Nẵng')::text AS "emptyReturnDepot",
+                        l.container_no AS "containerNumber",
+                        COALESCE(NULLIF(trim(l.iso_type),''), t.code) AS "typeCode",
+                        COALESCE(NULLIF(trim(l.seal_no),''), NULLIF(c.seal_no,'')) AS "sealNumber",
+                        c.gross_weight_kg AS "grossWeightKg",
                         1::int AS "containerCount",
-                        (COALESCE(eo.valid_until, v.valid_to) IS NOT NULL AND COALESCE(eo.valid_until, v.valid_to) < now()) AS "isExpired",
-                        (regexp_replace(lower(COALESCE(to_jsonb(c)->>'status','')),'[^a-z0-9]','','g') IN ('hold','customshold','inactive','blocked','damagedunsafe')) AS "isHeld",
-                        CASE
-                            WHEN eo.status = 'HELD' OR regexp_replace(lower(COALESCE(to_jsonb(c)->>'status','')),'[^a-z0-9]','','g') IN ('hold','customshold','inactive','blocked','damagedunsafe') THEN 'HELD'
-                            WHEN COALESCE(eo.valid_until, v.valid_to) IS NOT NULL AND COALESCE(eo.valid_until, v.valid_to) < now() THEN 'EXPIRED'
-                            ELSE 'ISSUED'
-                        END AS status
-                    FROM container_visits v
-                    JOIN containers c ON c.id=v.container_id
-                    JOIN container_declarations d ON d.id=v.declaration_id AND d.container_id=v.container_id
-                    LEFT JOIN LATERAL (
-                        SELECT o.do_number,o.valid_until,o.status,o.consignee_company_id FROM delivery_orders o
-                        WHERE upper(regexp_replace(o.bl_number,'\s+','','g'))=upper(regexp_replace(COALESCE(v.bl_booking_no,''),'\s+','','g'))
-                          AND o.status IN ('RELEASED','HELD') ORDER BY o.created_at DESC LIMIT 1) eo ON true
-                    WHERE v.load_status='full' AND d.load_status='full' AND v.visit_status='active'
-                        AND v.movement_type='vessel_discharge' AND v.data_status='verified'
-                        AND (eo.consignee_company_id = @p0 OR d.carrier_id = @p0 OR (eo.do_number IS NULL AND d.carrier_id IS NULL))
-                        AND v.started_at IS NOT NULL AND v.completed_at IS NULL
-                        AND (COALESCE(v.visit_reference,'') ILIKE @p1 OR COALESCE(v.bl_booking_no,'') ILIKE @p1 OR c.container_no ILIKE @p1)
-                    ORDER BY v.created_at DESC, v.id LIMIT 50
+                        false AS "isExpired",
+                        false AS "isHeld",
+                        'ISSUED'::text AS status
+                    FROM l
+                    LEFT JOIN containers c ON upper(c.container_no)=l.container_no
+                    LEFT JOIN container_types t ON t.id=c.container_type_id
+                    WHERE (l.do_number ILIKE @p1 OR l.bl_number ILIKE @p1 OR l.container_no ILIKE @p1)
+                    ORDER BY l.issued_date DESC NULLS LAST, l.do_number, l.container_no LIMIT 50
                     """, ct, company, "%" + term + "%");
             }
             catch
@@ -391,36 +393,28 @@ public sealed partial class ServiceDraftService(AppDbContext db, ICurrentUser us
                 """ + ExportJoins + " WHERE b.id=@p0 AND " + ExportEligible + filter +
                 " ORDER BY e.container_no,e.id LIMIT 50", ct, sourceId.Value, ids == null ? "%" + search + "%" : ids);
         }
-        var importFilter = ids == null ? " AND c.container_no ILIKE @p1" : " AND v.id=ANY(@p1)";
-        return await Rows("""
-            SELECT v.id AS "sourceContainerId",c.id AS "containerId",c.container_no AS "containerNumber",t.code AS "typeCode",
-                'IMPORT'::text AS flow,v.movement_type AS "movementType",v.visit_status AS "visitStatus",
+        var importFilter = ids == null ? " WHERE l.container_no ILIKE @p1" : " WHERE l.line_id=ANY(@p1)";
+        return await Rows(ImportEdoLinesCte + """
+            SELECT l.line_id AS "sourceContainerId",c.id AS "containerId",l.container_no AS "containerNumber",
+                COALESCE(NULLIF(trim(l.iso_type),''),t.code) AS "typeCode",
+                'IMPORT'::text AS flow,'vessel_discharge'::text AS "movementType",'active'::text AS "visitStatus",
                 'full'::text AS "loadStatus",
-                COALESCE(v.visit_reference,'') AS "edoNumber",
-                COALESCE(v.bl_booking_no,'') AS "blNumber",
-                CASE WHEN d.carrier_id=@p0 THEN d.cargo_type::text ELSE NULL END AS "cargoType",
-                CASE WHEN d.carrier_id=@p0 THEN d.seal_number ELSE NULL END AS "sealNumber",
+                l.do_number AS "edoNumber",
+                l.bl_number AS "blNumber",
+                NULL::text AS "cargoType",
+                COALESCE(NULLIF(trim(l.seal_no),''),NULLIF(c.seal_no,'')) AS "sealNumber",
                 NULL::numeric AS "vgmKg",NULL::numeric AS "targetTemperature",
                 (regexp_replace(lower(COALESCE(to_jsonb(c)->>'status','')),'[^a-z0-9]','','g') IN ('hold','customshold','inactive','blocked','damagedunsafe')) AS "isHeld",
                 EXISTS(
                     SELECT 1 FROM eport_service_drafts d2
                     JOIN eport_service_order_states o2 ON o2.draft_id=d2.id
                     WHERE d2.carrier_id=@p0 AND o2.status NOT IN ('DRAFT','CANCELLED','REJECTED')
-                      AND EXISTS(SELECT 1 FROM jsonb_array_elements(d2.container_snapshots) cs WHERE cs->>'sourceContainerId'=v.id::text)
+                      AND EXISTS(SELECT 1 FROM jsonb_array_elements(d2.container_snapshots) cs WHERE cs->>'sourceContainerId'=l.line_id::text)
                 ) AS "hasActiveOrder"
-            FROM container_visits v JOIN containers c ON c.id=v.container_id
-            JOIN container_types t ON t.id=c.container_type_id
-            JOIN container_declarations d ON d.id=v.declaration_id AND d.container_id=v.container_id
-            WHERE v.load_status='full' AND d.load_status='full' AND v.visit_status='active'
-                AND v.movement_type='vessel_discharge' AND v.data_status='verified'
-                AND (to_jsonb(v)->>'source_type' IS NULL OR to_jsonb(v)->>'source_type'='port_vessel')
-                AND v.started_at IS NOT NULL AND v.completed_at IS NULL
-                AND (v.valid_to IS NULL OR v.valid_to>=now())
-                AND (to_jsonb(v)->>'expected_available_at' IS NULL OR (to_jsonb(v)->>'expected_available_at')::timestamptz<=now())
-                AND regexp_replace(lower(COALESCE(to_jsonb(c)->>'status','')),'[^a-z0-9]','','g')
-                    NOT IN ('hold','customshold','inactive','blocked','damagedunsafe','cancelled','archived','gateout','departed','outside','outofyard')
-                AND (d.carrier_id=@p0 OR EXISTS(SELECT 1 FROM container_visit_access a WHERE a.container_visit_id=v.id AND a.carrier_id=@p0))
-            """ + importFilter + " ORDER BY c.container_no,v.id LIMIT 50", ct, company, ids == null ? "%" + search + "%" : ids);
+            FROM l
+            LEFT JOIN containers c ON upper(c.container_no)=l.container_no
+            LEFT JOIN container_types t ON t.id=c.container_type_id
+            """ + importFilter + " ORDER BY l.container_no,l.line_id LIMIT 50", ct, company, ids == null ? "%" + search + "%" : ids);
     }
 
     public async Task<object> Containers(string flow, Guid? sourceId, string? search, CancellationToken ct)
