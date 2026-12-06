@@ -571,7 +571,7 @@ async function act(userId, role, bookingId, action, input = {}) {
             (b.truck_id IS NOT NULL AND b.truck_id=(SELECT truck_id FROM bookings WHERE id=:bookingId)))
           UNION ALL SELECT b.id FROM bookings b WHERE b.id<>:bookingId
           AND (b.driver_id=:driverId OR (b.truck_id IS NOT NULL AND b.truck_id=(SELECT truck_id FROM bookings WHERE id=:bookingId)))
-          AND EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed'
+          AND EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW')
             AND NOT EXISTS(SELECT 1 FROM gate_transactions x WHERE x.booking_id=b.id AND x.gate_type='gate_out'
               AND x.status='completed' AND x.checked_at>=g.checked_at))
           LIMIT 1`, { bookingId, driverId: raw.driverId }, transaction);
