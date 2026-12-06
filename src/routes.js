@@ -387,6 +387,7 @@ const mountedRouters = [
   { prefix: '/cargo-notifications', tag: 'Cargo Notifications Direct', secured: false, router: cargoNotificationRoutes },
   { prefix: '/api/driver-bookings', tag: 'Driver Bookings', secured: true, router: driverBookingRoutes },
   { prefix: '/driver-bookings', tag: 'Driver Bookings Direct', secured: true, router: driverBookingRoutes },
+  { prefix: '/api/carrier-billing', tag: 'Carrier Billing', secured: true, router: require('./modules/carrier-billing/billing.routes') },
   { prefix: '/api/booking-dispatch', tag: 'Booking Dispatch', secured: true, router: dispatchRoutes },
   { prefix: '/booking-dispatch', tag: 'Booking Dispatch Direct', secured: true, router: dispatchRoutes },
   { prefix: '/api/users', tag: 'Users', secured: true, router: usersRoutes },

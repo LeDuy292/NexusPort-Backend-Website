@@ -208,7 +208,7 @@ public class GateVerificationService : IGateVerificationService
             }
         }
 
-        // Cổng ra: xe phải đã Gate In, chưa Gate Out và đã hoàn thành giao nhận container (bãi đã nhận, tài xế đã xác nhận).
+        // Cổng ra: xe phải đã Gate In, chưa Gate Out và bãi đã hoàn tất mọi thao tác của booking (tài xế không còn phải xác nhận container).
         if (isGateOut && booking != null && string.Equals(status, "PASS", StringComparison.OrdinalIgnoreCase))
         {
             var gateOutCheck = await GateOutDeliveryAsync(booking.Id, cancellationToken);
@@ -326,12 +326,10 @@ public class GateVerificationService : IGateVerificationService
         if (gatedOut > 0)
             return ("GATE_OUT_ALREADY", "Xe đã được ghi nhận ra cổng trước đó.");
         var pending = await _context.Database.SqlQueryRaw<int>(
-            "SELECT ((SELECT count(*) FROM booking_containers bc WHERE bc.booking_id={0} AND NOT EXISTS(" +
-            "SELECT 1 FROM container_confirmation_audits a WHERE a.booking_id=bc.booking_id AND a.container_id=bc.container_id)) + " +
-            "(SELECT count(*) FROM yard_tasks y WHERE y.booking_id={0} AND y.\"IsDeleted\"=false AND lower(y.\"Status\") NOT IN ('completed','cancelled','canceled')))::int AS \"Value\"",
+            "SELECT (SELECT count(*) FROM yard_tasks y WHERE y.booking_id={0} AND y.\"IsDeleted\"=false AND lower(y.\"Status\") NOT IN ('completed','cancelled','canceled'))::int AS \"Value\"",
             bookingId).SingleAsync(cancellationToken);
         if (pending > 0)
-            return ("GATE_OUT_DELIVERY_INCOMPLETE", "Xe chưa hoàn thành giao nhận container (bãi chưa xác nhận nhận hoặc tài xế chưa xác nhận). Chưa cho ra cổng.");
+            return ("GATE_OUT_DELIVERY_INCOMPLETE", "Xe chưa hoàn thành giao nhận container (bãi chưa hoàn tất thao tác). Chưa cho ra cổng.");
 
         // Phí đảo container chiều xuất: Transport Company phải thanh toán đủ trước khi xe ra cổng.
         // Bảng do dịch vụ bãi (Node) tạo; chưa có bảng nghĩa là chưa phát sinh phí nào.
