@@ -48,6 +48,26 @@ test("both handover points have paths from the entrance and back to the exit", (
     expect(shortestRoute(map, stop.id, "gate:GATE-02")).not.toBeNull();
   }
 });
+
+test("handover assignments use the current plan even when the configured map is older", async () => {
+  const old = buildTienSaMap();
+  old.version = "tien-sa-simple-old";
+  const service = new SmartRouteService({ load: async () => ({ map: old }) });
+  for (const location of ["A-S1", "A-S2"]) {
+    const handoverRow = { ...row, blockCode: null, targetLocation: location };
+    const inbound = await service.create(handoverRow, {
+      ...target, type: "area", block: null, bay: null, row: null, tier: null, location,
+    });
+    expect(inbound.status).toBe("available");
+    expect(inbound.map?.terminalPlan?.version).toBe(plan.version);
+    expect(inbound.destinationNode?.location).toBe(location);
+    const outbound = await service.create(handoverRow, {
+      ...target, type: "area", source: "gate", block: null, location: "GATE-02",
+    }, inbound.destinationNode!.id);
+    expect(outbound.status).toBe("available");
+    expect(outbound.mapVersion).toBe(plan.version);
+  }
+});
 test("simple route preserves assignment, follows C to rear and never invents metres or ETA", async () => {
   const service = new SmartRouteService({
     load: async () => ({ map: null, errorCode: "YARD_MAP_NOT_CONFIGURED" }),
