@@ -1,6 +1,7 @@
 import { PoolClient } from 'pg';
 import { getClient, query } from '../../../infrastructure/database/db';
 import { AppError, ConflictError } from '../../../shared/errors/app-error';
+import { normalizeDestinationKey, normalizeYardPosition } from '../../../shared/yard/yard-position';
 
 export interface DriverRouteRow {
   containerId: string; containerNumber: string; bookingId: string;
@@ -16,6 +17,9 @@ export interface DriverRouteRow {
   gateInAt?: string; gateOutAt?: string | null; containerConfirmedAt?: string | null;
   arrivedAt?: string | null; currentNodeId?: string | null; destinationKey?: string | null;
   yardCompletedAt?: string | null; exitGateCode?: string | null;
+  vehicleDwell?: {
+    deadlineAt: string; exitedAt: string | null; feeVnd: number | null;
+  } | null;
 }
 
 // The booking link is canonical: physical Gate In does not populate
@@ -26,10 +30,14 @@ export const driverRouteQuery = `
  b.booking_code AS "bookingCode",yard_booking_direction(b.id,bc.container_id) AS "bookingType",b.status::text AS "bookingStatus",
  gt.id AS "gateTransactionId",gt.status::text AS "gateStatus",g.code AS "gateCode",
  gt.checked_at AS "gateInAt",ex.checked_at AS "gateOutAt",
+ CASE WHEN dwell.gate_in_id IS NOT NULL THEN json_build_object(
+   'deadlineAt', dwell.deadline_at, 'exitedAt', dwell.exited_at,
+   'feeVnd', COALESCE(dwell.adjusted_fee_vnd, dwell.calculated_fee_vnd)
+ ) END AS "vehicleDwell",
  gt.driver_id AS "driverId",d.full_name AS "driverName",COALESCE(t.plate_number,b.vehicle_plate) AS "truckPlate",
  dest.slot_id AS "slotId",dest.zone,dest.block_code AS "blockCode",dest.bay,dest.row_no AS row,dest.tier,dest.slot_status AS "slotStatus",
  op."Id" AS "operationId",op."TaskCode" AS "taskCode",op."OperationType" AS "operationType",op."Status" AS "operationStatus",
- COALESCE(NULLIF(btrim(op."ToLocation"),''),CASE WHEN dest.slot_id IS NOT NULL THEN concat(dest.block_code,'-',dest.bay,'-',dest.row_no,'-',dest.tier) END,
+ COALESCE(NULLIF(btrim(op."ToLocation"),''),CASE WHEN dest.slot_id IS NOT NULL THEN concat_ws('.',dest.block_code,dest.bay,dest.row_no,dest.tier) END,
    pres.block_code,
    CASE WHEN ri.map_data->>'source'='demo_admission' THEN ri.map_data->>'handoverLocation' END) AS "targetLocation",
  pres.block_code AS "reservationBlock",pres.bay AS "reservationBay",pres.row_no AS "reservationRow",pres.tier AS "reservationTier",
@@ -48,6 +56,7 @@ export const driverRouteQuery = `
  JOIN LATERAL (SELECT * FROM gate_transactions x WHERE x.booking_id=b.id AND x.driver_id=b.driver_id
    AND x.gate_type='gate_in' AND x.status='completed' ORDER BY x.checked_at DESC,x.id DESC LIMIT 1) gt ON true
  JOIN gates g ON g.id=gt.gate_id
+ LEFT JOIN vehicle_dwell_visits dwell ON dwell.gate_in_id=gt.id
  LEFT JOIN LATERAL (SELECT x.checked_at FROM gate_transactions x WHERE x.booking_id=b.id
    AND x.gate_type='gate_out' AND x.status='completed' AND x.checked_at>=gt.checked_at ORDER BY x.checked_at DESC LIMIT 1) ex ON true
  LEFT JOIN LATERAL (SELECT yt.* FROM yard_tasks yt WHERE yt."ContainerId"=c.id AND yt."DriverId"=gt.driver_id
@@ -64,7 +73,7 @@ export const driverRouteQuery = `
  LEFT JOIN LATERAL (
    SELECT ys.id AS slot_id,yb.id AS block_id,yb.zone,yb.code AS block_code,ys.bay,ys.row_no,ys.tier,ys.status::text AS slot_status,false AS reserved
    FROM yard_slots ys JOIN yard_blocks yb ON yb.id=ys.block_id
-   CROSS JOIN LATERAL regexp_match(op."ToLocation",'^(.*)-([0-9]+)-([0-9]+)-([0-9]+)$') loc
+   CROSS JOIN LATERAL regexp_match(btrim(op."ToLocation"),'^([a-z][a-z0-9]*)[._-]B?([0-9]+)[._-]R?([0-9]+)[._-]T?([0-9]+)$','i') loc
    WHERE lower(yb.code)=lower(loc[1]) AND ys.bay=loc[2]::numeric AND ys.row_no=loc[3]::numeric AND ys.tier=loc[4]::numeric LIMIT 1
  ) operation_slot ON true
  LEFT JOIN LATERAL (
@@ -107,7 +116,7 @@ export const driverRouteQuery = `
    AND (ex.checked_at IS NULL OR ex.checked_at>now()-interval '24 hours')
  ORDER BY b.id,c.id,gt.checked_at DESC`;
 
-export const routeDestinationKey = (row: DriverRouteRow) => `${row.operationId ?? ''}|${row.targetLocation ?? row.slotId ?? ''}`;
+export const routeDestinationKey = (row: DriverRouteRow) => `${row.operationId ?? ''}|${normalizeYardPosition(row.targetLocation ?? row.slotId ?? '')}`;
 
 export class DriverRouteRepository {
   async resolveDriverId(accountId: string): Promise<string | null> {
@@ -155,7 +164,7 @@ export class DriverRouteRepository {
       if (!row.containerConfirmedAt) {
         if (row.bookingStatus !== 'checked_in') throw new ConflictError('Booking cần đang thực hiện giao nhận.');
         if (!row.yardCompletedAt) throw new ConflictError('Chưa hoàn tất thao tác bãi của booking này.');
-        if (!row.arrivedAt || row.destinationKey!==routeDestinationKey(row)) throw new ConflictError('Vui lòng xác nhận đã đến đúng điểm giao nhận.');
+        if (!row.arrivedAt || normalizeDestinationKey(row.destinationKey)!==routeDestinationKey(row)) throw new ConflictError('Vui lòng xác nhận đã đến đúng điểm giao nhận.');
         await client.query(`INSERT INTO container_confirmation_audits(id,booking_id,container_id,driver_id,condition,notes,container_status_after,confirmed_at,created_at)
           VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,now(),now()) ON CONFLICT(booking_id,container_id) DO NOTHING`,
           [bookingId,containerId,driverId,condition,notes ?? null,row.bookingType==='dropoff'?'in_yard':'moving']);

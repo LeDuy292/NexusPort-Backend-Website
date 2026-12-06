@@ -127,7 +127,7 @@ public class YardDischargeService : IYardDischargeService
                 var slot = bestCandidate.Value.Slot;
                 allocatedSlotIds.Add(slot.Id);
 
-                var slotCoordinate = $"{slot.Block.Code}-{slot.Bay:D2}-{slot.Row:D2}-{slot.Tier}";
+                var slotCoordinate = YardPosition.Format(slot.Block.Code, slot.Bay, slot.Row, slot.Tier);
                 stackWeights[slotCoordinate] = cont.GrossWeightKg;
 
                 // Ghi nhận phân bổ gom nhóm theo 4.5.1
@@ -320,7 +320,7 @@ public class YardDischargeService : IYardDischargeService
                 matchedContainer.DamagePhotos = dto.DamagePhotos;
             }
 
-            var finalSlot = !string.IsNullOrEmpty(dto.ActualSlot) ? dto.ActualSlot : matchedContainer.ReservedSlot;
+            var finalSlot = YardPosition.Normalize(!string.IsNullOrEmpty(dto.ActualSlot) ? dto.ActualSlot : matchedContainer.ReservedSlot);
 
             // Cập nhật lại DB (kèm ảnh chụp hư hỏng nếu có)
             await UpdateManifestContainerStatusAsync(matchedManifestId.Value, cleanNo, matchedContainer.DischargeStatus, matchedContainer.DischargedAt.Value, matchedContainer.Condition, matchedContainer.InspectionNotes, finalSlot, dto.DamagePhotos, cancellationToken);
@@ -400,7 +400,7 @@ public class YardDischargeService : IYardDischargeService
         var match = containers.FirstOrDefault(c => string.Equals(c.ContainerNumber, dto.ContainerNumber, StringComparison.OrdinalIgnoreCase));
         if (match != null)
         {
-            match.ReservedSlot = dto.NewSlotCoordinate;
+            match.ReservedSlot = YardPosition.Normalize(dto.NewSlotCoordinate);
             match.AllocationReason = $"Điều độ điều chỉnh thủ công: {dto.Reason ?? "Theo chỉ đạo hiện trường"}";
             await UpdateManifestPayloadWithAllocationsAsync(dto.ManifestId, payload, containers, cancellationToken);
 
@@ -469,7 +469,7 @@ public class YardDischargeService : IYardDischargeService
             // Kiểm tra tầng đỡ vật lý: Tầng N > 1 phải có tầng N-1 bên dưới
             if (slot.Tier > 1)
             {
-                var lowerSlotKey = $"{blockCode}-{slot.Bay:D2}-{slot.Row:D2}-{slot.Tier - 1}";
+                var lowerSlotKey = YardPosition.Format(blockCode, slot.Bay, slot.Row, slot.Tier - 1);
                 
                 // Kiểm tra xem tầng dưới đã có container trong stackWeights hoặc trong DB chưa
                 var lowerTierSlot = emptySlots.FirstOrDefault(es =>
@@ -776,7 +776,7 @@ public class YardDischargeService : IYardDischargeService
                         Consignee = consignee,
                         Commodity = commodity,
                         SealNumber = seal,
-                        ReservedSlot = reservedSlot,
+                        ReservedSlot = YardPosition.Normalize(reservedSlot),
                         IsPreAllocated = isPreAllocated,
                         AllocationScore = allocationScore,
                         AllocationReason = allocationReason,
@@ -1042,11 +1042,8 @@ public class YardDischargeService : IYardDischargeService
 
     private async Task MarkSlotOccupiedAsync(string slotCoordinate, string containerNo, CancellationToken cancellationToken)
     {
-        var parts = slotCoordinate.Split(new[] { '-', '.' });
-        if (parts.Length < 4) return;
-        var blockCode = parts[0];
-        if (!int.TryParse(parts[1], out var bay) || !int.TryParse(parts[2], out var row) || !int.TryParse(parts[3], out var tier))
-            return;
+        if (YardPosition.Parse(slotCoordinate) is not { } position) return;
+        var (blockCode, bay, row, tier) = position;
 
         await _context.Database.OpenConnectionAsync(cancellationToken);
         try
@@ -1139,7 +1136,7 @@ public class YardDischargeService : IYardDischargeService
             foreach (var cont in containers.Where(c => !string.IsNullOrEmpty(c.ReservedSlot)))
             {
                 var task = existingTasks.FirstOrDefault(t => t.ContainerNo.Equals(cont.ContainerNumber, StringComparison.OrdinalIgnoreCase));
-                var blockCode = cont.ReservedSlot?.Split('-')[0] ?? "R";
+                var blockCode = YardPosition.Parse(cont.ReservedSlot)?.Block ?? "R";
                 var suffix = cont.ContainerNumber.Length >= 4 ? cont.ContainerNumber.Substring(cont.ContainerNumber.Length - 4) : cont.ContainerNumber;
 
                 if (task == null)
