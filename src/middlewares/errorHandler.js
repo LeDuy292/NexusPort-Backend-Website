@@ -31,14 +31,17 @@ function errorHandler(err, req, res, next) {
 
   // Default: 500 Internal Server Error
   const statusCode = err.statusCode || err.status || 500;
-  const message =
-    nodeEnv === 'production'
-      ? 'Lỗi hệ thống nội bộ. Vui lòng thử lại sau.'
-      : err.message || 'Lỗi không xác định.';
+  // Chỉ che nội dung lỗi máy chủ (5xx) khi chạy production. Lỗi nghiệp vụ (4xx, ví dụ 409 chưa đủ điều kiện)
+  // do mình chủ động ném ra và cần hiện đúng lý do cho người dùng.
+  const exposeMessage = statusCode < 500 || nodeEnv !== 'production';
+  const message = exposeMessage
+    ? err.message || 'Lỗi không xác định.'
+    : 'Lỗi hệ thống nội bộ. Vui lòng thử lại sau.';
 
   return res.status(statusCode).json({
     success: false,
     message,
+    ...(err.code && statusCode < 500 ? { code: err.code } : {}),
   });
 }
 
