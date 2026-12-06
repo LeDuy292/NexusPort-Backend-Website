@@ -21,7 +21,8 @@ async function getProfile(userId) {
 
 // Cargo comes from the exact booking declaration, never from legacy shared master data.
 const BOOKING_FIELDS = `SELECT b.id, b.booking_code AS "bookingCode", b.booking_type AS "bookingType",
-  b.status::text AS status, b.driver_id AS "driverId", d.full_name AS "driverName",
+  b.status::text AS status,
+  (SELECT max(a.created_at) FROM audit_logs a WHERE a.target_id=b.id AND a.action='MANUAL_COMPLETE_FLOW') AS "administrativelyCompletedAt", b.driver_id AS "driverId", d.full_name AS "driverName",
   cr.company_name AS "carrierName", COALESCE(t.plate_number,b.vehicle_plate) AS "truckPlate",
   b.appointment_start AS "appointmentStart", b.appointment_end AS "appointmentEnd",
   b.approved_at AS "approvedAt", b.rejected_reason AS "rejectedReason", b.description,
