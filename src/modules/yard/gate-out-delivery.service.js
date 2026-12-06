@@ -868,21 +868,24 @@ class GateOutDeliveryService {
       }
     }
 
+    // Chiều xuất (dropoff): container ở lại bãi, chỉ xe rỗng ra cổng nên không được giải phóng ô bãi.
+    const [bkTypeRow] = await sequelize.query(
+      `SELECT b.booking_type::text AS booking_type FROM bookings b WHERE b.booking_code = :code LIMIT 1`,
+      { replacements: { code: yardReq.booking_code || '' }, type: sequelize.QueryTypes.SELECT }
+    ).catch(() => [null]);
+    const isDropoff = bkTypeRow?.booking_type === 'dropoff';
+
     // 4. CHUYỂN TRẠNG THÁI BÃI HOÀN TẤT -> TÀI XẾ DI CHUYỂN ĐẾN CỔNG RA (CHƯA HOÀN THÀNH CHUYẾN)
     yardReq.status = 'COMPLETED';
     yardReq.flow_step = 5;
-    yardReq.slot_status = 'Available';
+    yardReq.slot_status = isDropoff ? 'Occupied' : 'Available';
     yardReq.released_at = now;
     yardReq.note = `Bãi đã xác nhận hoàn tất giao nhận lúc ${now.toLocaleTimeString('vi-VN')}. Xe di chuyển đến ${gateName} để kiểm soát xuất cổng.`;
     await yardReq.save();
 
     // 4.1. Nếu là booking chiều nhập (pickup — cont cẩu lên xe mang ra cổng), giải phóng ô bãi trên sơ đồ 2D.
     //      Nếu là chiều xuất (dropoff — cont vừa hạ xuống bãi, xe rỗng đi ra), giữ nguyên vị trí cont trong bãi.
-    const [bkTypeRow] = await sequelize.query(
-      `SELECT b.booking_type::text AS booking_type FROM bookings b WHERE b.booking_code = :code LIMIT 1`,
-      { replacements: { code: yardReq.booking_code || '' }, type: sequelize.QueryTypes.SELECT }
-    ).catch(() => [null]);
-    if (bkTypeRow?.booking_type !== 'dropoff') {
+    if (!isDropoff) {
       await releaseYardSlotForGatedOutContainer(yardReq.container_id, yardReq.yard_slot);
     }
 
@@ -947,6 +950,8 @@ class GateOutDeliveryService {
       success: true,
       message: `Đã xác nhận hoàn tất tại bãi cho container ${yardReq.container_id}! Tài xế đã được chuyển sang trạng thái di chuyển đến ${gateName} để qua cổng ra.`,
       data: {
+        isDropoff,
+        containerStaysInYard: isDropoff,
         containerId: yardReq.container_id,
         truckPlate: yardReq.truck_plate,
         driverName: yardReq.driver_name,
