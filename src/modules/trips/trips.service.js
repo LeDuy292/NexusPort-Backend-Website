@@ -20,6 +20,8 @@ async function recordHistory(tripId, fromStatus, toStatus, changedBy, note = nul
   }, { transaction });
 }
 
+const COMPLETED_STATUSES = ['Completed', 'Gate Out Completed', 'Vehicle Returned'];
+
 const IN_PROGRESS_STATUSES = [
   'Acknowledged',
   'Vehicle Picked Up',
@@ -28,14 +30,12 @@ const IN_PROGRESS_STATUSES = [
   'In Transit',
   'Arrived at Yard',
   'Container Delivered',
-  'Gate Out Completed',
-  'Vehicle Returned',
 ];
 
 function resolveStatusGroup(status) {
   if (status === 'Assigned') return 'ASSIGNED';
   if (IN_PROGRESS_STATUSES.includes(status)) return 'IN_PROGRESS';
-  if (status === 'Completed') return 'COMPLETED';
+  if (COMPLETED_STATUSES.includes(status)) return 'COMPLETED';
   if (status === 'Cancelled') return 'CANCELLED';
   return 'OTHER';
 }
@@ -95,7 +95,7 @@ async function syncTripsWithDispatch(userId) {
        FROM transport_trips t
        JOIN bookings b ON b.id = t.booking_id
        LEFT JOIN booking_dispatch_state ds ON ds.booking_id = b.id
-      WHERE t.driver_id = :userId AND t.status NOT IN ('Completed', 'Cancelled')`,
+      WHERE t.driver_id = :userId AND t.status NOT IN ('Completed', 'Gate Out Completed', 'Vehicle Returned', 'Cancelled')`,
     { replacements: { userId }, type: sequelize.QueryTypes.SELECT },
   );
   for (const r of rows) {
@@ -125,7 +125,7 @@ async function getMyTrips(driverId, { status, page = 1, limit = 20 } = {}) {
     if (sLower === 'active') {
       // Các chuyến đang hoạt động (chưa hoàn thành, chưa hủy)
       where.status = {
-        [Op.notIn]: ['Completed', 'Cancelled'],
+        [Op.notIn]: [...COMPLETED_STATUSES, 'Cancelled'],
       };
     } else if (sLower === 'assigned') {
       where.status = 'Assigned';
@@ -134,7 +134,7 @@ async function getMyTrips(driverId, { status, page = 1, limit = 20 } = {}) {
         [Op.in]: IN_PROGRESS_STATUSES,
       };
     } else if (sLower === 'completed') {
-      where.status = 'Completed';
+      where.status = { [Op.in]: COMPLETED_STATUSES };
     } else if (sLower === 'cancelled') {
       where.status = 'Cancelled';
     } else {
@@ -293,34 +293,19 @@ async function confirmContainerDelivery(tripId, driverId, deliveryData = {}) {
   return result;
 }
 
-/**
- * Tài xế xác nhận Gate Out (Container Delivered → Gate Out Completed).
- */
+/** Gate Out is the end of the port journey. */
 async function confirmGateOut(tripId, driverId, note) {
-  return advanceStatus(tripId, driverId, 'Container Delivered', 'Gate Out Completed', 'gate_out_at', note);
-}
-
-/**
- * Tài xế xác nhận trả xe (Gate Out Completed → Vehicle Returned → Completed).
- * Trả xe và hoàn thành chuyến trong 1 bước.
- */
-async function confirmVehicleReturn(tripId, driverId, note) {
   const result = await sequelize.transaction(async (t) => {
-    const trip = await findAndValidateTrip(tripId, driverId, 'Gate Out Completed', t);
+    const trip = await findAndValidateTrip(tripId, driverId, 'Container Delivered', t);
     const fromStatus = trip.status;
     const now = new Date();
-
     trip.status = 'Completed';
-    trip.vehicle_returned_at = now;
+    trip.gate_out_at = now;
     trip.completed_at = now;
     await trip.save({ transaction: t });
-
-    await recordHistory(tripId, fromStatus, 'Vehicle Returned', driverId, note, t);
-    await recordHistory(tripId, 'Vehicle Returned', 'Completed', driverId, 'Chuyến đã hoàn thành', t);
-
+    await recordHistory(tripId, fromStatus, 'Completed', driverId, note || 'Chuyến hoàn thành khi xe qua cổng ra', t);
     return { ...formatTrip(trip), nextStep: null };
   });
-
   emitTripStatusUpdated(result, 'Completed');
   return result;
 }
@@ -377,7 +362,9 @@ async function getAllTrips({ driverId, status, page = 1, limit = 20 } = {}) {
   if (driverId) where.driver_id = driverId;
   if (status && status !== 'all') {
     if (status === 'active') {
-      where.status = { [Op.notIn]: ['Completed', 'Cancelled'] };
+      where.status = { [Op.notIn]: [...COMPLETED_STATUSES, 'Cancelled'] };
+    } else if (String(status).toLowerCase() === 'completed') {
+      where.status = { [Op.in]: COMPLETED_STATUSES };
     } else {
       where.status = status;
     }
@@ -548,7 +535,7 @@ async function findAndValidateTrip(tripId, driverId, expectedStatus, transaction
     throw err;
   }
 
-  if (trip.status === 'Completed') {
+  if (COMPLETED_STATUSES.includes(trip.status)) {
     const err = new Error('Chuyến đã hoàn thành, không thể thực hiện thao tác này.');
     err.statusCode = 400;
     throw err;
@@ -635,7 +622,7 @@ function formatTrip(trip) {
     eirNo: trip.eir_no || null,
     eirPhotos: Array.isArray(trip.eir_photo_urls) ? trip.eir_photo_urls : [],
     recipientName: trip.recipient_name,
-    status: trip.status,
+    status: COMPLETED_STATUSES.includes(trip.status) ? 'Completed' : trip.status,
     statusGroup,
     nextStep: NEXT_STATUS_MAP[trip.status] || null,
     mapping: {
@@ -684,8 +671,7 @@ function formatTrip(trip) {
       arrivedAtYard: trip.arrived_at_yard_at,
       containerDelivered: trip.container_delivered_at,
       gateOut: trip.gate_out_at,
-      vehicleReturned: trip.vehicle_returned_at,
-      completed: trip.completed_at,
+      completed: trip.gate_out_at || trip.completed_at,
     },
     appointmentStart: trip.appointment_start,
     appointmentEnd: trip.appointment_end,
@@ -707,7 +693,6 @@ module.exports = {
   confirmArrivedAtYard,
   confirmContainerDelivery,
   confirmGateOut,
-  confirmVehicleReturn,
   createTrip,
   getAllTrips,
   getYardNavigation,
