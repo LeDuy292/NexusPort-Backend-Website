@@ -2,7 +2,7 @@
 const { formatYardPosition, normalizeYardPosition } = require('../../utils/yard-position');
 
 const { Op } = require('sequelize');
-const { assertDriverHandedOver } = require('./gate-out-handover-guard');
+const { assertDriverHandedOver, getDriverHandoverStatus } = require('./gate-out-handover-guard');
 const { sequelize } = require('../../config/database');
 const { validate: isUuid } = require('uuid');
 const { YardGateOutRequest } = require('../../models/YardGateOutRequest');
@@ -499,7 +499,14 @@ async function getGateOutRequestById(id) {
   } catch (err) {
     console.warn('[getGateOutRequestById] Failed to build slotMap:', err.message);
   }
-  return formatGateOutRequest(request, slotMap);
+  const formatted = formatGateOutRequest(request, slotMap);
+  // Cho giao diện biết tài xế đã đến điểm giao nhận chưa để khóa nút điều khiển thiết bị khi chưa đến
+  try {
+    formatted.driverHandover = await getDriverHandoverStatus(request.container_id);
+  } catch (err) {
+    console.warn('[getGateOutRequestById] Failed to read driver handover status:', err.message);
+  }
+  return formatted;
 }
 
 /**
