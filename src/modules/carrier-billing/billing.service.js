@@ -56,13 +56,37 @@ async function payment(user,id) {
       if(!['CANCELLED','EXPIRED'].includes(info.status))return {checkoutUrl:p.checkout_url,status:'PENDING'};
       [p]=await read("UPDATE carrier_dwell_payments SET order_code=nextval('carrier_dwell_payment_code_seq'),checkout_url=NULL WHERE gate_in_id=:id RETURNING *",{id},transaction);
     }
-    const cfg=gateway.payosConfig(),description=`LUU TRU ${p.order_code}`.slice(0,25);
+    const cfg={...gateway.payosConfig(),...paymentReturnUrls('dwell',id)},description=`LUU TRU ${p.order_code}`.slice(0,25);
     const signature=crypto.createHmac('sha256',cfg.checksum).update(`amount=${amount}&cancelUrl=${cfg.cancelUrl}&description=${description}&orderCode=${p.order_code}&returnUrl=${cfg.returnUrl}`).digest('hex');
     const info=await gateway.payosCall('POST','/v2/payment-requests',{orderCode:Number(p.order_code),amount,description,returnUrl:cfg.returnUrl,cancelUrl:cfg.cancelUrl,signature});
     if(!info.checkoutUrl)throw fail('Chưa nhận được liên kết thanh toán.',502);
     await sequelize.query("UPDATE carrier_dwell_payments SET checkout_url=:url,status='PENDING' WHERE gate_in_id=:id",{replacements:{id,url:info.checkoutUrl},transaction});
     return {checkoutUrl:info.checkoutUrl,status:'PENDING'};
   });
+}
+function paymentReturnUrls(kind,id) {
+  const url=new URL('/carrier-billing',gateway.payosConfig().returnUrl);
+  url.searchParams.set('tab','extra');url.searchParams.set('paymentKind',kind);url.searchParams.set('paymentId',id);
+  return {returnUrl:url.href,cancelUrl:url.href};
+}
+async function syncPayment(user,id) {
+  if(!uuid.test(id))throw fail('Mã phí không hợp lệ.',422);
+  const cid=await company(user);
+  const [p]=await read(`SELECT p.* FROM carrier_dwell_payments p JOIN vehicle_dwell_visits d ON d.gate_in_id=p.gate_in_id
+    JOIN bookings b ON b.id=d.booking_id WHERE p.gate_in_id=:id AND b.carrier_id=:cid`,{id,cid});
+  if(!p)throw fail('Không tìm thấy giao dịch.',404);
+  if(p.status==='PAID')return {status:'PAID'};
+  if(!p.checkout_url)return {status:'PENDING'};
+  const info=await gateway.payosCall('GET',`/v2/payment-requests/${p.order_code}`);
+  if(info.status==='PAID'){
+    if(Number(info.amountPaid)!==Number(p.amount))throw fail('Giao dịch chưa khớp số tiền.',409);
+    await sequelize.query(`UPDATE carrier_dwell_payments SET status='PAID',paid_at=COALESCE(paid_at,now()),bank_reference=:ref
+      WHERE gate_in_id=:id AND order_code=:orderCode AND status<>'PAID'`,{replacements:{id,orderCode:p.order_code,ref:info.transactions?.[0]?.reference||String(p.order_code)}});
+    const [settled]=await read('SELECT status FROM carrier_dwell_payments WHERE gate_in_id=:id',{id});
+    if(settled?.status!=='PAID')throw fail('Giao dịch vừa thay đổi. Vui lòng kiểm tra lại.',409);
+    return {status:'PAID'};
+  }
+  return {status:['CANCELLED','EXPIRED'].includes(info.status)?'CANCELLED':'PENDING'};
 }
 async function receipt(user,kind,id) {
   if(!uuid.test(id)||!['gate','dwell','shifting'].includes(kind))throw fail('Phiếu thanh toán không hợp lệ.',422);
@@ -90,4 +114,4 @@ async function receipt(user,kind,id) {
   return { ...rows[0],number:`PT-${kind.toUpperCase()}-${id}`,buyer,
     notice:'PHIẾU THANH TOÁN DEMO — Không thay thế hóa đơn điện tử hoặc chứng từ thuế. Không kê khai VAT trên phiếu này.' };
 }
-module.exports={company,overview,payment,read,receipt};
+module.exports={company,overview,payment,read,receipt,syncPayment,paymentReturnUrls};

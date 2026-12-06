@@ -1,5 +1,5 @@
 jest.mock('../src/config/database',()=>({sequelize:{query:jest.fn(),transaction:jest.fn()}}));
-jest.mock('../src/modules/yard/yard-shifting-charges',()=>({payosReady:jest.fn(()=>true),payosCall:jest.fn()}));
+jest.mock('../src/modules/yard/yard-shifting-charges',()=>({payosReady:jest.fn(()=>true),payosCall:jest.fn(),payosConfig:()=>({returnUrl:'https://demo.example/services'})}));
 const {sequelize}=require('../src/config/database');
 const svc=require('../src/modules/carrier-billing/billing.service');
 beforeEach(()=>jest.clearAllMocks());
@@ -35,6 +35,34 @@ test('cannot create payment for another company',async()=>{
  sequelize.transaction.mockImplementation(fn=>fn({}));
  await expect(svc.payment({id:'user'},'11111111-1111-1111-1111-111111111111')).rejects.toMatchObject({statusCode:404});
  expect(sequelize.query.mock.calls[1][1].replacements.cid).toBe('company-a');
+});
+test('PayOS returns directly to the correct company payment page',()=>{
+ const urls=svc.paymentReturnUrls('dwell','charge-id');
+ const url=new URL(urls.returnUrl);
+ expect(url.pathname).toBe('/carrier-billing');expect(url.searchParams.get('paymentId')).toBe('charge-id');
+ expect(url.searchParams.get('paymentKind')).toBe('dwell');expect(urls.cancelUrl).toBe(urls.returnUrl);
+});
+test('automatic payment check never creates a link and cannot check another company charge',async()=>{
+ const gateway=require('../src/modules/yard/yard-shifting-charges');
+ sequelize.query.mockResolvedValueOnce([{carrier_id:'company-a'}]).mockResolvedValueOnce([]);
+ await expect(svc.syncPayment({id:'user'},'11111111-1111-1111-1111-111111111111')).rejects.toMatchObject({statusCode:404});
+ expect(gateway.payosCall).not.toHaveBeenCalled();
+ expect(sequelize.query.mock.calls[1][1].replacements.cid).toBe('company-a');
+});
+test('automatic check settles only an exact gateway payment',async()=>{
+ const gateway=require('../src/modules/yard/yard-shifting-charges');
+ sequelize.query.mockResolvedValueOnce([{carrier_id:'company-a'}]).mockResolvedValueOnce([{status:'PENDING',checkout_url:'https://pay.example',order_code:123,amount:25000}])
+ .mockResolvedValueOnce([]).mockResolvedValueOnce([{status:'PAID'}]);
+ gateway.payosCall.mockResolvedValue({status:'PAID',amountPaid:25000,transactions:[{reference:'bank-1'}]});
+ await expect(svc.syncPayment({id:'user'},'11111111-1111-1111-1111-111111111111')).resolves.toEqual({status:'PAID'});
+ expect(gateway.payosCall).toHaveBeenCalledWith('GET','/v2/payment-requests/123');
+});
+test('return query parameters cannot turn an underpaid transfer into paid',async()=>{
+ const gateway=require('../src/modules/yard/yard-shifting-charges');
+ sequelize.query.mockResolvedValueOnce([{carrier_id:'company-a'}]).mockResolvedValueOnce([{status:'PENDING',checkout_url:'https://pay.example',order_code:123,amount:25000}]);
+ gateway.payosCall.mockResolvedValue({status:'PAID',amountPaid:2000});
+ await expect(svc.syncPayment({id:'user'},'11111111-1111-1111-1111-111111111111')).rejects.toMatchObject({statusCode:409});
+ expect(sequelize.query).toHaveBeenCalledTimes(2);
 });
 test('cannot pay unreviewed or waived charges',async()=>{
  sequelize.query.mockResolvedValueOnce([{carrier_id:'company-a'}]).mockResolvedValueOnce([{revision:0,exited_at:new Date(),calculated_fee_vnd:25000}]);
