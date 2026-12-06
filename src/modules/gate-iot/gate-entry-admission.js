@@ -35,7 +35,7 @@ async function findVehicleAlreadyInGate(plate, bookingCode = '', transaction = u
       g.checked_at AS entered_at
     FROM bookings b
     LEFT JOIN trucks t ON t.id = b.truck_id
-    JOIN gate_transactions g ON g.booking_id = b.id AND g.gate_type = 'gate_in' AND g.status = 'completed'
+    JOIN gate_transactions g ON g.booking_id = b.id AND g.gate_type = 'gate_in' AND g.status = 'completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW')
     WHERE upper(regexp_replace(COALESCE(t.plate_number, b.vehicle_plate, ''), '[^a-zA-Z0-9]', '', 'g')) = :plate
       AND (:code = '' OR upper(b.booking_code) = :code)
       AND NOT EXISTS (
@@ -116,7 +116,7 @@ async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = 
       AND (b.driver_id=:driverId OR b.truck_id=:truckId)
       AND (EXISTS(SELECT 1 FROM gate_entry_orders e WHERE e.booking_id=b.id
         AND e.status IN ('pending_ack','active') AND e.valid_until>now() AND b.status::text IN ('approved','ready'))
-      OR EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed'
+      OR EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW')
         AND NOT EXISTS(SELECT 1 FROM gate_transactions x WHERE x.booking_id=b.id AND x.gate_type='gate_out'
           AND x.status='completed' AND x.checked_at>=g.checked_at))) LIMIT 1`, {
       bookingId: booking.id, driverId: booking.driver_id, truckId: booking.truck_id,
@@ -163,7 +163,7 @@ async function recordEntryPassage({ bookingId = null, driverUserId = null, sourc
       FROM gate_entry_orders e JOIN bookings b ON b.id=e.booking_id JOIN drivers d ON d.id=b.driver_id
       WHERE e.status IN ('active','pending_ack') AND now()>=e.valid_from AND now()<e.valid_until
         AND b.status::text IN ('approved','ready')
-        AND NOT EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed')
+        AND NOT EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW'))
         AND (CAST(:bookingId AS uuid) IS NULL OR b.id=CAST(:bookingId AS uuid))
         AND (CAST(:driverUserId AS uuid) IS NULL OR d.user_id=CAST(:driverUserId AS uuid))
       ORDER BY e.issued_at ASC, e.id
@@ -207,7 +207,7 @@ async function settleOpenedGates() {
       AND c.requested_at<=now()-CAST(:settle AS integer) * interval '1 second' AND c.requested_at>now()-interval '10 minutes'
       AND e.status IN ('active','pending_ack') AND c.requested_at>=e.valid_from
       AND NOT EXISTS(SELECT 1 FROM gate_barrier_commands x WHERE x.gate_code=c.gate_code AND x.action='close' AND x.requested_at>c.requested_at)
-      AND NOT EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=e.booking_id AND g.gate_type='gate_in' AND g.status='completed')
+      AND NOT EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=e.booking_id AND g.gate_type='gate_in' AND g.status='completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW'))
     ORDER BY e.booking_id,c.requested_at LIMIT 10`, { settle });
   for (const item of opened) {
     try { await recordEntryPassage({ bookingId: item.booking_id, source: 'gate-open' }); }
