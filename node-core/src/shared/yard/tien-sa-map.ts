@@ -77,6 +77,10 @@ export function isTienSaBlock(block: string | null | undefined): boolean {
   return plan.areas.some((area) => area.code === block);
 }
 
+export function isTienSaHandover(location: string | null | undefined): boolean {
+  return handoverStops.some(([code]) => code === location);
+}
+
 export function returnsToMainRoad(block: string | null | undefined): boolean {
   return (
     plan.areas.find((area) => area.code === block)?.accessPolicy === "return"
