@@ -441,13 +441,48 @@ async function extractDocument({ imageBase64, fileBase64, docType = 'AUTO' }) {
   };
 }
 
+function getAiServiceUrl() {
+  const raw = String(
+    process.env.AI_SERVICE_URL ||
+    process.env.RAILWAY_SERVICE_AI_SERVICE_URL ||
+    'http://127.0.0.1:8000'
+  ).trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  return `https://${raw}`;
+}
+
+async function callYoloContainerDamage(imageBase64, confThreshold = 0.25) {
+  const baseUrl = getAiServiceUrl();
+  if (!baseUrl) return null;
+  try {
+    const res = await fetch(`${baseUrl}/api/v1/inspect-container-damage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_base64: imageBase64, conf_threshold: confThreshold }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const payload = await res.json().catch(() => null);
+    const data = payload?.data;
+    if (!data || !data.available) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 2. AI Giám định vỏ Container & Seal lập biên bản EIR tự động.
- * Kết hợp Azure Vision Image Analysis (OCR ISO 6346 + Caption + Tags) để phân loại tình trạng vỏ container.
+ * Kết hợp model YOLOv8n tự huấn luyện (phát hiện & khoanh vùng 5 loại hư hại vỏ container)
+ * cùng Azure Vision Image Analysis 4.0 (OCR ISO 6346, Seal & kiểm tra ảnh có phải container).
  */
 async function inspectContainerCondition({ imageBase64, expectedContainerNo = '', expectedSealNo = '' }) {
   const buffer = decodeBase64Image(imageBase64);
-  const analysis = await analyzeWithAzureVision(buffer, ['read', 'caption', 'tags']);
+  const [analysis, yoloResult] = await Promise.all([
+    analyzeWithAzureVision(buffer, ['read', 'caption', 'tags']),
+    callYoloContainerDamage(imageBase64, 0.25),
+  ]);
   const { rawText, avgOcrConfidence, caption, captionConfidence, tags } = analysis;
 
   const containers = extractContainersFromText(rawText);
@@ -589,9 +624,42 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
     };
   }
 
-  const condition = matchedRule ? 'DAMAGED' : 'SOUND';
-  const severity = matchedRule ? matchedRule.severity : 'light';
-  const damageType = matchedRule ? matchedRule.damageType : 'Móp';
+  const yoloDetections = Array.isArray(yoloResult?.detections) ? yoloResult.detections : [];
+  const yoloPrimary = yoloResult?.primaryDamage || yoloDetections[0] || null;
+  const yoloUsed = Boolean(yoloResult?.available);
+
+  if (yoloDetections.length > 0) {
+    // Đưa kết quả phát hiện từ model YOLOv8n tự huấn luyện lên đầu findings
+    const grouped = new Map();
+    for (const det of yoloDetections) {
+      const key = `${det.labelVi}|${det.severity}`;
+      if (!grouped.has(key)) {
+        grouped.set(key, {
+          damageType: det.damageType,
+          labelVi: det.labelVi,
+          severity: det.severity,
+          count: 0,
+          maxConf: det.confidence,
+        });
+      }
+      const g = grouped.get(key);
+      g.count += 1;
+      g.maxConf = Math.max(g.maxConf, det.confidence);
+    }
+    for (const g of grouped.values()) {
+      findings.unshift({
+        damageType: g.damageType,
+        severity: g.severity,
+        reason: `YOLOv8 phát hiện ${g.count} vùng ${g.labelVi.toLowerCase()} (độ tin cậy ${Math.round(g.maxConf * 100)}%)`,
+        matchedSignals: [g.labelVi],
+        source: 'yolov8n-container-damage-v1',
+      });
+    }
+  }
+
+  const condition = yoloPrimary || matchedRule ? 'DAMAGED' : 'SOUND';
+  const severity = yoloPrimary ? yoloPrimary.severity : (matchedRule ? matchedRule.severity : 'light');
+  const damageType = yoloPrimary ? yoloPrimary.damageType : (matchedRule ? matchedRule.damageType : 'Móp');
 
   const summaryParts = [];
   if (detectedContainerNo) {
@@ -600,7 +668,15 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
   if (detectedSealNo) {
     summaryParts.push(`Ghi nhận số seal: ${detectedSealNo}.`);
   }
-  if (matchedRule) {
+  if (yoloPrimary) {
+    const detSummary = yoloDetections
+      .slice(0, 4)
+      .map((d) => `${d.labelVi} (${Math.round(d.confidence * 100)}%)`)
+      .join(', ');
+    summaryParts.push(
+      `Model YOLOv8 giám định vỏ container phát hiện ${yoloDetections.length} vùng hư hại: ${detSummary} (nhóm chính "${damageType}", mức độ ${severity === 'severe' ? 'Nặng' : severity === 'medium' ? 'Vừa' : 'Nhẹ'}).`
+    );
+  } else if (matchedRule) {
     summaryParts.push(`Kết luận sơ bộ AI: ${matchedRule.label} (nhóm "${matchedRule.damageType}", mức độ ${severity === 'severe' ? 'Nặng' : severity === 'medium' ? 'Vừa' : 'Nhẹ'}).`);
   } else {
     summaryParts.push('Kết luận sơ bộ AI: Chưa ghi nhận dấu hiệu thủng, móp nặng hay rỉ sét rõ rệt trên khung hình; nhân viên hiện trường vui lòng kiểm tra trực quan và bổ sung mô tả nếu có hư hại nhỏ.');
@@ -611,18 +687,22 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
 
   const overallConfidence = Number(
     (
-      (avgOcrConfidence > 0 && captionConfidence > 0
-        ? (avgOcrConfidence + captionConfidence) / 2
-        : Math.max(avgOcrConfidence, captionConfidence, 0.72))
+      yoloPrimary
+        ? Math.max(yoloPrimary.confidence, captionConfidence || 0)
+        : (avgOcrConfidence > 0 && captionConfidence > 0
+          ? (avgOcrConfidence + captionConfidence) / 2
+          : Math.max(avgOcrConfidence, captionConfidence, 0.72))
     ).toFixed(3)
   );
 
   return {
-    provider: 'azure-ai-vision-4.0',
+    provider: yoloUsed ? 'yolov8n-container-damage-v1 + azure-ai-vision-4.0' : 'azure-ai-vision-4.0',
+    yoloModel: yoloUsed ? (yoloResult.model || 'yolov8n-container-damage-v1') : null,
     condition, // 'SOUND' | 'DAMAGED' | 'NOT_A_CONTAINER'
     isContainerPhoto: true,
     damageType,
     severity, // 'light' | 'medium' | 'severe'
+    detections: yoloDetections,
     detectedContainerNo,
     containerIsoValid: primaryContainer ? primaryContainer.valid : null,
     containerAutoCorrected: primaryContainer ? Boolean(primaryContainer.autoCorrected) : false,
