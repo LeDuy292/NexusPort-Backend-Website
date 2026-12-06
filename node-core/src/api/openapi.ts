@@ -182,14 +182,6 @@ const operationOverrides: Record<string, Record<string, unknown>> = {
       properties: { bookingId: { type: 'string', format: 'uuid' }, action: { type: 'string', enum: ['arrive'] }, currentNodeId: { type: 'string', maxLength: 120 } },
     } } } },
   },
-  'POST /api/v1/drivers/me/routes/{containerId}/confirm-container': {
-    summary: 'Confirm the booked container after arrival and verified yard completion; return the next route',
-    security: [{ BearerAuth: [] }],
-    requestBody: { required: true, content: { 'application/json': { schema: {
-      type: 'object', required: ['bookingId'], additionalProperties: false,
-      properties: { bookingId: { type: 'string', format: 'uuid' }, condition: { type: 'string', enum: ['OK', 'DAMAGED', 'ISSUE'] }, notes: { type: 'string', maxLength: 1000 } },
-    } } } },
-  },
   'GET /api/v1/dispatcher/bookings/ready': {
     summary: 'List approved bookings and their containers, driver and vehicle for dispatch',
     security: [{ BearerAuth: [] }],
