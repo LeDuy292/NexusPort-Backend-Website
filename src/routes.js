@@ -19,6 +19,7 @@ const cargoNotificationRoutes = require('./modules/cargo-notifications/cargoNoti
 const aiVisionRoutes = require('./modules/ai-vision/aiVision.routes');
 const damageInspectionRoutes = require('./modules/damage-inspection/damageInspection.routes');
 const { nodeEnv } = require('./config/env');
+const { formatYardPosition } = require('./utils/yard-position');
 
 const systemRoutes = Router();
 const healthHandler = (_req, res) => {
@@ -75,7 +76,12 @@ async function upsertYardReservationRow(item) {
   const size = bay % 2 !== 0 ? 20 : (parseInt(item.size, 10) === 20 ? 20 : 40);
   const bookingCode = String(item.bookingCode || item.booking?.id || '').trim();
   const status = String(item.status || 'reserved').trim();
-  const payload = { ...item, containerId: contId || item.containerId, containerNo: contId || item.containerNo, blockCode, bay, row: rowNo, tier, size, status, updatedAt: new Date().toISOString() };
+  const coordinate = formatYardPosition(blockCode, bay, rowNo, tier);
+  const payload = {
+    ...item, containerId: contId || item.containerId, containerNo: contId || item.containerNo,
+    blockCode, bay, row: rowNo, tier, size, status, updatedAt: new Date().toISOString(),
+    coordinate, slotCode: coordinate, posCode: coordinate, fullLocation: coordinate, slotName: coordinate,
+  };
 
   await sequelize.query(`
     INSERT INTO persistent_yard_reservations (id, container_no, booking_code, block_code, bay, row_no, tier, size, status, data, updated_at)
@@ -132,9 +138,12 @@ yardReservationsRoutes.get('/', async (_req, res) => {
   try {
     await ensureYardResTable();
     const [rows] = await sequelize.query(`
-      SELECT data FROM persistent_yard_reservations ORDER BY updated_at DESC;
+      SELECT data, block_code, bay, row_no, tier FROM persistent_yard_reservations ORDER BY updated_at DESC;
     `);
-    return res.json((rows || []).map((r) => r.data).filter(Boolean));
+    return res.json(rows.filter(row => row.data).map(row => {
+      const coordinate = formatYardPosition(row.block_code, row.bay, row.row_no, row.tier);
+      return { ...row.data, coordinate, slotCode: coordinate, posCode: coordinate, fullLocation: coordinate, slotName: coordinate };
+    }));
   } catch (err) {
     console.warn('[YardReservations] DB read error:', err.message);
     return res.status(500).json({ success: false, message: 'Không thể đọc vị trí đặt chỗ bãi từ PostgreSQL' });

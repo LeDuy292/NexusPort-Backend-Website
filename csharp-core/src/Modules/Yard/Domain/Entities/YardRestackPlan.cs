@@ -11,7 +11,7 @@ public class YardRestackPlan : BaseEntity, IAggregateRoot
     public string PlanCode { get; set; } = string.Empty;
     public string TargetContainerNo { get; set; } = string.Empty;
     public string? TargetContainerType { get; set; } = "40FT HC";
-    public string TargetLocation { get; set; } = string.Empty; // e.g. "C01-04-10-1"
+    public string TargetLocation { get; set; } = string.Empty; // e.g. "C01.04.10.1"
     public string BlockCode { get; set; } = "C01";
     public string TargetDestination { get; set; } = "Xe Đầu Kéo Cổng C";
     public int TotalMoves { get; set; } = 0;

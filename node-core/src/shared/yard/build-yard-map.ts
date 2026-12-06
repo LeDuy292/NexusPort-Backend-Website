@@ -1,3 +1,4 @@
+import { formatYardPosition } from './yard-position';
 import drawing from './reference-layout.json';
 import { YardMap, yardMapSchema } from '../../modules/driver/domain/smart-route';
 
@@ -56,7 +57,7 @@ export function buildExcelYardMap(slots: Slot[], updatedAt = new Date().toISOStr
       }
     }else{lane=laneId('main',y);x=area.zone==='B'?665:725;accessY=y;}
     const id=`slot:${slot.id}`;
-    addNode(id,x,accessY,`${slot.block}-${slot.bay}-${slot.row}-${slot.tier} · Điểm giao nhận`,{slotId:slot.id,blockCode:slot.block,location:`${slot.block}-${slot.bay}-${slot.row}-${slot.tier}`});
+    addNode(id,x,accessY,`${formatYardPosition(slot.block, slot.bay, slot.row, slot.tier)} · Điểm giao nhận`,{slotId:slot.id,blockCode:slot.block,location:formatYardPosition(slot.block, slot.bay, slot.row, slot.tier)});
     addEdge(`access:slot:${slot.id}`,lane,id,true);
     if(!knownBlocks.has(slot.block)){
       knownBlocks.add(slot.block);const blockId=`block:${slot.block}`;
