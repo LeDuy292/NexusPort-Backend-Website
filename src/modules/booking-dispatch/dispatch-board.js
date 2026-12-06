@@ -4,7 +4,6 @@ const { QueryTypes } = require('sequelize');
 const { sequelize } = require('../../config/database');
 const { BOOKING_FIELDS } = require('../driver-bookings/driver-bookings.service');
 const { POLICY, decorate, fail } = require('./dispatch.policy');
-const { syncManifestGateBookings } = require('./dispatch.service');
 const admission = require('./yard-admission');
 
 const FILTERS = ['all', 'waiting', 'called', 'inside', 'exited', 'absent'];
@@ -61,7 +60,6 @@ async function getBoard(date, { page: rawPage = '1', filter = 'all' } = {}, incl
   if (typeof rawPage !== 'string' || !/^[1-9]\d{0,8}$/.test(rawPage) || !FILTERS.includes(filter)) {
     throw fail('Trang hoặc trạng thái điều phối không hợp lệ.', 422);
   }
-  await syncManifestGateBookings().catch(() => {});
   const now = new Date();
   const params = { date, page: Number(rawPage), filter, size: PAGE_SIZE, now: now.toISOString(),
     early: POLICY.earlyArrivalMinutes, grace: POLICY.lateGraceMinutes };
@@ -82,7 +80,7 @@ async function getBoard(date, { page: rawPage = '1', filter = 'all' } = {}, incl
       WHERE ${scope.condition}
     ), stats AS (
       SELECT count(*) FILTER (WHERE ${filtersSql})::int AS total,
-        count(*) FILTER (WHERE trip_group='queue' AND can_call)::int AS ready,
+        count(*) FILTER (WHERE trip_group='queue' AND dispatch_status IN ('ready','arrived'))::int AS ready,
         count(*) FILTER (WHERE trip_group='queue' AND dispatch_status='not-arrived')::int AS absent,
         count(*) FILTER (WHERE trip_group='queue' AND dispatch_status IN ('called','acknowledged'))::int AS called
       FROM eligible
@@ -97,7 +95,7 @@ async function getBoard(date, { page: rawPage = '1', filter = 'all' } = {}, incl
     ), page_bookings AS (
       ${BOOKING_FIELDS} JOIN page_ids ON page_ids.id=b.id
     )
-    SELECT metadata.*,yard.inside,yard.occupied,
+    SELECT metadata.*,yard.inside,yard.occupied,yard.automatic,
       (SELECT COALESCE(jsonb_agg(to_jsonb(b)||jsonb_build_object('group',p.trip_group) ORDER BY p.position),'[]'::jsonb)
        FROM page_bookings b JOIN page_ids p ON p.id=b.id) AS bookings
     FROM metadata CROSS JOIN (${admission.occupancySql}) yard`, params);

@@ -78,7 +78,7 @@ public class ContainerPositionSummaryDto
     public int Tier { get; set; }
     public string SlotStatus { get; set; } = "empty";
     public bool HasReeferPlug { get; set; }
-    public string FormattedLocation => $"{BlockCode}-{Bay:D2}-{Row:D2}-{Tier}";
+    public string FormattedLocation => $"{BlockCode}.{Bay:D2}.{Row:D2}.{Tier}";
 }
 
 public class BlockingContainerInfoDto
@@ -201,7 +201,7 @@ public class StackSlotDto
     public string Status { get; set; } = "empty";
     public bool HasReeferPlug { get; set; }
     public bool IsReserved { get; set; }
-    public string FormattedLocation => $"{BlockCode}-{Bay:D2}-{Row:D2}-{Tier}";
+    public string FormattedLocation => $"{BlockCode}.{Bay:D2}.{Row:D2}.{Tier}";
 }
 
 public class ContainerMovementDto

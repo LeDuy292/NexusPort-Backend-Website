@@ -1,3 +1,4 @@
+import { formatYardPosition } from '../../../shared/yard/yard-position';
 import { PoolClient } from 'pg';
 import { getClient, query } from '../../../infrastructure/database/db';
 import { AppError, ConflictError, NotFoundError } from '../../../shared/errors/app-error';
@@ -162,7 +163,7 @@ export class DestinationRepository {
         await client.query(`UPDATE yard_slots SET status = 'reserved' WHERE id = $1`, [input.slotId]);
       }
 
-      const location = `${slot.block}-${slot.bay}-${slot.row}-${slot.tier}`;
+      const location = formatYardPosition(slot.block, slot.bay, slot.row, slot.tier);
       await client.query(
         `UPDATE yard_tasks
             SET "ToLocation" = $2, "BlockCode" = $3, "AssignedAt" = now(),
