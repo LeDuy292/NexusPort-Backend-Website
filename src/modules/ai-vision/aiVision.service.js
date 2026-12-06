@@ -599,9 +599,8 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
   const isValidContainerPhoto = Boolean(detectedContainerNo) || (hasContainerCue && !hasStrongNonContainerCue);
 
   if (!isValidContainerPhoto) {
-    const detectedDesc = caption ? ` ("${caption}")` : '';
     warnings.unshift(
-      `Ảnh tải lên không phải ảnh chụp vỏ container thực tế${detectedDesc}. Vui lòng tải ảnh chụp trực tiếp thân, vách, cửa hoặc niêm phong container để AI giám định EIR.`
+      'Ảnh tải lên không phải ảnh chụp vỏ container thực tế. Vui lòng tải ảnh chụp trực tiếp thân, vách, cửa hoặc niêm phong container để AI giám định EIR.'
     );
     return {
       provider: 'azure-ai-vision-4.0',
@@ -680,9 +679,6 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
     summaryParts.push(`Kết luận sơ bộ AI: ${matchedRule.label} (nhóm "${matchedRule.damageType}", mức độ ${severity === 'severe' ? 'Nặng' : severity === 'medium' ? 'Vừa' : 'Nhẹ'}).`);
   } else {
     summaryParts.push('Kết luận sơ bộ AI: Chưa ghi nhận dấu hiệu thủng, móp nặng hay rỉ sét rõ rệt trên khung hình; nhân viên hiện trường vui lòng kiểm tra trực quan và bổ sung mô tả nếu có hư hại nhỏ.');
-  }
-  if (caption) {
-    summaryParts.push(`Mô tả hình ảnh Azure Vision: "${caption}".`);
   }
 
   const overallConfidence = Number(
