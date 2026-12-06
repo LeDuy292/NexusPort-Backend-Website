@@ -479,10 +479,16 @@ async function callYoloContainerDamage(imageBase64, confThreshold = 0.25) {
  */
 async function inspectContainerCondition({ imageBase64, expectedContainerNo = '', expectedSealNo = '' }) {
   const buffer = decodeBase64Image(imageBase64);
-  const [analysis, yoloResult] = await Promise.all([
-    analyzeWithAzureVision(buffer, ['read', 'caption', 'tags']),
+  const [azureOutcome, yoloResult] = await Promise.all([
+    analyzeWithAzureVision(buffer, ['read', 'caption', 'tags']).catch((error) => ({ azureError: error })),
     callYoloContainerDamage(imageBase64, 0.25),
   ]);
+  // Azure Vision chưa cấu hình hoặc lỗi: vẫn dùng mô hình YOLO phát hiện hư hỏng nếu dịch vụ AI nội bộ chạy được.
+  const azureUnavailable = Boolean(azureOutcome?.azureError);
+  if (azureUnavailable && !yoloResult?.available) throw azureOutcome.azureError;
+  const analysis = azureUnavailable
+    ? { rawText: '', avgOcrConfidence: 0, caption: '', captionConfidence: 0, tags: [] }
+    : azureOutcome;
   const { rawText, avgOcrConfidence, caption, captionConfidence, tags } = analysis;
 
   const containers = extractContainersFromText(rawText);
@@ -596,7 +602,11 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
     Boolean(detectedContainerNo) ||
     /\b(shipping container|cargo container|intermodal|container|cargo|freight|truck|trailer|tractor|shipping|corrugated|steel|metal|door|seal|port|shipyard|yard|crane|warehouse|boxcar)\b/i.test(visualWithoutShip);
 
-  const isValidContainerPhoto = Boolean(detectedContainerNo) || (hasContainerCue && !hasStrongNonContainerCue);
+  // Không có Azure thì không kiểm tra được ảnh có phải vỏ container: chấp nhận ảnh và ghi chú rõ ở cảnh báo.
+  const isValidContainerPhoto = azureUnavailable || Boolean(detectedContainerNo) || (hasContainerCue && !hasStrongNonContainerCue);
+  if (azureUnavailable) {
+    warnings.push('Chưa kiểm tra được ảnh có phải vỏ container và chưa đọc được mã container/seal (Azure Vision chưa sẵn sàng). Kết quả chỉ dựa trên mô hình phát hiện hư hỏng.');
+  }
 
   if (!isValidContainerPhoto) {
     warnings.unshift(
