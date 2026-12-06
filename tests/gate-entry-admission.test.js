@@ -30,7 +30,7 @@ test('pausing automatic admission blocks new permits but accepts a previously is
 });
 
 function bookingAtGate(candidate) {
-  return sequelize.query.mockResolvedValueOnce([{ id: 'gate' }]).mockResolvedValueOnce([candidate]);
+  return sequelize.query.mockResolvedValueOnce([{ id: 'gate' }]).mockResolvedValueOnce([]).mockResolvedValueOnce([candidate]);
 }
 
 test('on-time scan uses the shared yard lock and creates a gate order without driver acknowledgment', async () => {
@@ -43,7 +43,7 @@ test('on-time scan uses the shared yard lock and creates a gate order without dr
   expect(yard.lock).toHaveBeenCalledWith(transaction);
   expect(yard.requireSpace).toHaveBeenCalledWith(transaction);
   expect(yard.assignDestination).toHaveBeenCalledWith('booking', transaction);
-  const stateWrite = sequelize.query.mock.calls[4];
+  const stateWrite = sequelize.query.mock.calls[5];
   expect(stateWrite[0]).toContain("'gate_admitted'");
   expect(stateWrite[0]).toContain('acknowledged_at=NULL');
   expect(stateWrite[1].replacements.userId).toBe('officer');
@@ -89,3 +89,4 @@ test('hardware proof requires an unused manual command or a PASS record with an 
   expect(claimSql).toContain("v.status='PASS'");
   expect(claimSql).toContain("e.status='active'");
 });
+

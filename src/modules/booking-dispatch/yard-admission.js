@@ -33,7 +33,7 @@ async function setAutomatic(automatic, userId) {
 // A booking occupies one place throughout invitation -> passage -> Gate Out.
 // The UNION also prevents a consumed invitation being counted a second time.
 const occupancySql = `WITH inside AS (
-  SELECT DISTINCT g.booking_id FROM gate_transactions g WHERE g.gate_type='gate_in' AND g.status='completed'
+  SELECT DISTINCT g.booking_id FROM gate_transactions g WHERE g.gate_type='gate_in' AND g.status='completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW')
   AND NOT EXISTS(SELECT 1 FROM gate_transactions x WHERE x.booking_id=g.booking_id
     AND x.gate_type='gate_out' AND x.status='completed' AND x.checked_at>=g.checked_at)
 ), reserved AS (
@@ -113,7 +113,7 @@ async function runAutoAdmission() {
   // Repair missing demo directions for trips already inside, without inventing
   // arrival/handover events. Real Yard destinations always take precedence.
   const inside = await read(`SELECT DISTINCT g.booking_id FROM gate_transactions g JOIN bookings b ON b.id=g.booking_id
-    WHERE g.gate_type='gate_in' AND g.status='completed' AND b.status::text='checked_in'
+    WHERE g.gate_type='gate_in' AND g.status='completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW') AND b.status::text='checked_in'
     AND NOT EXISTS(SELECT 1 FROM gate_transactions x WHERE x.booking_id=b.id AND x.gate_type='gate_out' AND x.status='completed')
     AND EXISTS(SELECT 1 FROM booking_containers bc WHERE bc.booking_id=b.id AND NOT EXISTS(
       SELECT 1 FROM driver_route_instructions ri WHERE ri.booking_id=b.id AND ri.driver_id=b.driver_id
