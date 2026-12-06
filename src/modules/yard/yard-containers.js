@@ -1,4 +1,5 @@
 'use strict';
+const { normalizeYardPosition } = require('../../utils/yard-position');
 
 /**
  * Danh sách container đang có mặt trong bãi (dữ liệu thật) cho trang "Chi Tiết Container".
@@ -95,16 +96,16 @@ async function getYardContainers() {
     const d = detailMap.get(no) || {};
     const bay = String(s.bay).padStart(2, '0');
     const row = String(s.row).padStart(2, '0');
-    const position = `${s.block}-${bay}-${row}-${s.tier}`;
+    const position = `${s.block}.${bay}.${row}.${s.tier}`;
 
     const history = [];
     (taskMap.get(no) || []).forEach((t) => history.push({
       at: iso(t.receivedAt || t.endAt || t.startAt || t.at),
       event: t.receivedAt ? 'Bãi tiếp nhận container' : `Lệnh bãi ${t.code || ''}`.trim(),
-      desc: [t.op, t.from && t.to ? `${t.from} → ${t.to}` : null, t.status].filter(Boolean).join(' · '),
+      desc: [t.op, t.from && t.to ? `${normalizeYardPosition(t.from)} → ${normalizeYardPosition(t.to)}` : null, t.status].filter(Boolean).join(' · '),
     }));
     (moveMap.get(no) || []).forEach((m) => history.push({
-      at: iso(m.at), event: m.type || 'Dịch chuyển', desc: [m.from && m.to ? `${m.from} → ${m.to}` : null, m.note].filter(Boolean).join(' · '),
+      at: iso(m.at), event: m.type || 'Dịch chuyển', desc: [m.from && m.to ? `${normalizeYardPosition(m.from)} → ${normalizeYardPosition(m.to)}` : null, m.note].filter(Boolean).join(' · '),
     }));
     (gateMap.get(no) || []).forEach((g) => history.push({
       at: iso(g.at), event: g.type === 'gate_out' ? 'Xe qua cổng ra' : 'Xe qua cổng vào', desc: [g.gateName, g.status].filter(Boolean).join(' · '),

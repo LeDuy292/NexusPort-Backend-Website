@@ -31,7 +31,7 @@ internal static class LiveRestackAnalyzer
         if (target?.Slot?.Block == null)
         {
             var rawLoc = !string.IsNullOrWhiteSpace(request.Location) ? request.Location.Trim() : (request.BlockCode ?? "B02-01-01-1");
-            var parts = rawLoc.Split(new[] { '-', '.' }, StringSplitOptions.RemoveEmptyEntries);
+            var parts = YardPosition.Normalize(rawLoc).Split(new[] { '-', '.' }, StringSplitOptions.RemoveEmptyEntries);
             var bCode = parts.Length > 0 ? parts[0].Trim().ToUpperInvariant() : "B02";
             var bay = parts.Length > 1 && int.TryParse(parts[1], out var b) ? b : 1;
             var row = parts.Length > 2 && int.TryParse(parts[2], out var r) ? r : 1;
@@ -280,7 +280,7 @@ internal static class LiveRestackAnalyzer
     }
 
     internal static string Location(YardSlot slot) =>
-        $"{slot.Block.Code}-{slot.Bay:D2}-{slot.Row:D2}-{slot.Tier}";
+        YardPosition.Format(slot.Block.Code, slot.Bay, slot.Row, slot.Tier);
 
     private sealed class AppointmentQueryResult
     {

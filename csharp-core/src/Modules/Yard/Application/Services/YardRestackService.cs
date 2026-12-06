@@ -89,7 +89,7 @@ LIMIT 100").ToListAsync(cancellationToken);
         {
             ContainerNo = dto.TargetContainerNo,
             Location = dto.TargetLocation,
-            TargetDestination = dto.TargetDestination,
+            TargetDestination = YardPosition.Normalize(dto.TargetDestination),
             RestackBackToOriginal = dto.RestackBackToOriginal
         }, cancellationToken);
         if (!current.CanExecute)
@@ -157,7 +157,7 @@ LIMIT 100").ToListAsync(cancellationToken);
                 ContainerNo = dto.TargetContainerNo,
                 Location = dto.TargetLocation,
                 BlockCode = dto.BlockCode,
-                TargetDestination = dto.TargetDestination,
+                TargetDestination = YardPosition.Normalize(dto.TargetDestination),
                 RestackBackToOriginal = dto.RestackBackToOriginal
             }, cancellationToken);
 
@@ -301,15 +301,15 @@ LIMIT 100").ToListAsync(cancellationToken);
         if (targetSteps.Count != 1 || targetStep == null || targetStep.StepType != "ReleaseTarget" ||
             targetStep.StepNumber != moveSteps.Count + 1 ||
             !string.Equals(targetStep.ContainerNo, plan.TargetContainerNo, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(targetStep.FromLocation, plan.TargetLocation, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(targetStep.ToLocation, plan.TargetDestination, StringComparison.OrdinalIgnoreCase) ||
+            !YardPosition.Same(targetStep.FromLocation, plan.TargetLocation) ||
+            !YardPosition.Same(targetStep.ToLocation, plan.TargetDestination) ||
             orderedSteps.Select(s => s.StepNumber).Distinct().Count() != orderedSteps.Count)
             throw new ValidationException("Plan", "Chuỗi lệnh lấy container không hợp lệ; cần tạo kế hoạch mới.");
         if (moveSteps.Count != analysis.BlockingContainers.Count ||
             moveSteps.Where((step, index) =>
                 !string.Equals(step.ContainerNo, analysis.BlockingContainers[index].ContainerNo, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(step.FromLocation, analysis.BlockingContainers[index].CurrentLocation, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(step.ToLocation, analysis.BlockingContainers[index].RecommendedBufferSlot, StringComparison.OrdinalIgnoreCase)).Any())
+                !YardPosition.Same(step.FromLocation, analysis.BlockingContainers[index].CurrentLocation) ||
+                !YardPosition.Same(step.ToLocation, analysis.BlockingContainers[index].RecommendedBufferSlot)).Any())
             throw new ValidationException("Plan", "Vị trí bãi đã thay đổi. Hãy phân tích và tạo lại kế hoạch.");
 
         var equipment = await _context.Set<NexusPort.Modules.Equipment.Domain.Entities.Equipment>()
@@ -331,7 +331,7 @@ LIMIT 100").ToListAsync(cancellationToken);
         foreach (var move in moveSteps)
         {
             var slot = slots.FirstOrDefault(s =>
-                string.Equals(LiveRestackAnalyzer.Location(s), move.ToLocation, StringComparison.OrdinalIgnoreCase));
+                YardPosition.Same(LiveRestackAnalyzer.Location(s), move.ToLocation));
             if (slot == null)
                 throw new ValidationException("BufferSlot", $"Không tìm thấy ô {move.ToLocation}.");
             var reserved = await _context.Database.ExecuteSqlInterpolatedAsync(
@@ -426,7 +426,7 @@ LIMIT 100").ToListAsync(cancellationToken);
         if (currentStep.StepType == "RestackBack")
             throw new ValidationException("RestackBack", "Không thể trả container về tầng cũ khi container đỡ phía dưới đã rời bãi.");
         if (!string.IsNullOrWhiteSpace(dto.CompletedLocation) &&
-            !string.Equals(dto.CompletedLocation.Trim(), currentStep.ToLocation, StringComparison.OrdinalIgnoreCase))
+            !YardPosition.Same(dto.CompletedLocation.Trim(), currentStep.ToLocation))
             throw new ValidationException("CompletedLocation", "Vị trí thực tế khác kế hoạch; dừng và lập lại phần việc còn lại.");
 
         var container = await _context.Set<NexusPort.Modules.Container.Domain.Entities.Container>()
@@ -440,8 +440,7 @@ LIMIT 100").ToListAsync(cancellationToken);
         var position = await _context.Set<ContainerPosition>()
             .Include(p => p.Slot).ThenInclude(s => s.Block)
             .SingleOrDefaultAsync(p => p.ContainerId == container.Id && p.IsCurrent, cancellationToken);
-        if (position == null || !string.Equals(LiveRestackAnalyzer.Location(position.Slot),
-                currentStep.FromLocation, StringComparison.OrdinalIgnoreCase))
+        if (position == null || !YardPosition.Same(LiveRestackAnalyzer.Location(position.Slot), currentStep.FromLocation))
             throw new ValidationException("FromLocation", "Container không còn ở ô nguồn đã lên kế hoạch.");
         var above = await _context.Set<ContainerPosition>().Include(p => p.Slot)
             .AnyAsync(p => p.IsCurrent && p.Slot.YardBlockId == position.Slot.YardBlockId &&
@@ -457,8 +456,7 @@ LIMIT 100").ToListAsync(cancellationToken);
         if (!currentStep.IsTargetContainer)
         {
             var slots = await _context.Set<YardSlot>().Include(s => s.Block).ToListAsync(cancellationToken);
-            destination = slots.FirstOrDefault(s => string.Equals(
-                LiveRestackAnalyzer.Location(s), currentStep.ToLocation, StringComparison.OrdinalIgnoreCase));
+            destination = slots.FirstOrDefault(s => YardPosition.Same(LiveRestackAnalyzer.Location(s), currentStep.ToLocation));
             var expected = currentStep.StepType == "MoveToBuffer" ? "reserved" : "empty";
             if (destination == null || destination.Status != expected ||
                 await _context.Set<ContainerPosition>().AnyAsync(p => p.IsCurrent && p.SlotId == destination.Id, cancellationToken))
@@ -551,8 +549,7 @@ LIMIT 100").ToListAsync(cancellationToken);
         var slots = await _context.Set<YardSlot>().Include(s => s.Block).ToListAsync(cancellationToken);
         foreach (var step in plan.Steps.Where(s => s.StepType == "MoveToBuffer" && s.Status != "Completed"))
         {
-            var slot = slots.FirstOrDefault(s => string.Equals(
-                LiveRestackAnalyzer.Location(s), step.ToLocation, StringComparison.OrdinalIgnoreCase));
+            var slot = slots.FirstOrDefault(s => YardPosition.Same(LiveRestackAnalyzer.Location(s), step.ToLocation));
             if (slot != null)
                 await _context.Database.ExecuteSqlInterpolatedAsync(
                     $"UPDATE yard_slots SET status = 'empty'::yard_slot_status WHERE id = {slot.Id} AND status = 'reserved'::yard_slot_status", cancellationToken);
@@ -655,9 +652,9 @@ ALTER TABLE yard_restack_plan_steps ADD COLUMN IF NOT EXISTS ""UpdatedBy"" varch
             PlanCode = plan.PlanCode,
             TargetContainerNo = plan.TargetContainerNo,
             TargetContainerType = plan.TargetContainerType,
-            TargetLocation = plan.TargetLocation,
+            TargetLocation = YardPosition.Normalize(plan.TargetLocation),
             BlockCode = plan.BlockCode,
-            TargetDestination = plan.TargetDestination,
+            TargetDestination = YardPosition.Normalize(plan.TargetDestination),
             TotalMoves = plan.TotalMoves,
             RestackBackToOriginal = plan.RestackBackToOriginal,
             Status = plan.Status,
@@ -679,8 +676,8 @@ ALTER TABLE yard_restack_plan_steps ADD COLUMN IF NOT EXISTS ""UpdatedBy"" varch
                 ContainerType = s.ContainerType,
                 IsTargetContainer = s.IsTargetContainer,
                 StepType = s.StepType,
-                FromLocation = s.FromLocation,
-                ToLocation = s.ToLocation,
+                FromLocation = YardPosition.Normalize(s.FromLocation),
+                ToLocation = YardPosition.Normalize(s.ToLocation),
                 Status = s.Status,
                 EquipmentCode = s.EquipmentCode,
                 OperatorName = s.OperatorName,
