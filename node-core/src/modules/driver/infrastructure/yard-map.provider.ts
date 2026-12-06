@@ -2,6 +2,7 @@ import { readFile } from "fs/promises";
 import { query } from "../../../infrastructure/database/db";
 import { YardMap, yardMapSchema } from "../domain/smart-route";
 import referenceLayout from "../../../shared/yard/reference-layout.json";
+import { normalizeYardPosition } from "../../../shared/yard/yard-position";
 
 export interface YardMapSnapshot {
   map: YardMap | null;
@@ -57,6 +58,15 @@ export class ConfiguredYardMapProvider implements YardMapProvider {
         return { map: null, errorCode: "YARD_MAP_EXPIRED" };
       }
       const map = result.data;
+      for (const node of map.nodes) {
+        if (node.location) {
+          const location = normalizeYardPosition(node.location);
+          if (node.label === node.location || node.label.startsWith(node.location + " ·")) {
+            node.label = location + node.label.slice(node.location.length);
+          }
+          node.location = location;
+        }
+      }
       if (mapId) {
         // Keep operational occupancy live; map snapshots never invent current container positions.
         const [conditions, slots] = await Promise.all([
@@ -65,11 +75,12 @@ export class ConfiguredYardMapProvider implements YardMapProvider {
             WHERE map_id=$1 AND (valid_until IS NULL OR valid_until>now())`,
             [mapId],
           ),
-          this
+          map.layout ? this
             .read(`SELECT ys.id,yb.code AS block,ys.bay,ys.row_no AS row,ys.tier,ys.status::text AS status,
             (SELECT cp.container_id FROM container_positions cp WHERE cp.slot_id=ys.id AND cp.is_current=true
               ORDER BY cp.placed_at DESC LIMIT 1) AS "containerId"
-            FROM yard_slots ys JOIN yard_blocks yb ON yb.id=ys.block_id WHERE yb.is_active=true ORDER BY yb.code,ys.bay,ys.row_no,ys.tier`),
+            FROM yard_slots ys JOIN yard_blocks yb ON yb.id=ys.block_id WHERE yb.is_active=true ORDER BY yb.code,ys.bay,ys.row_no,ys.tier`)
+            : { rows: [] },
         ]);
         for (const condition of conditions.rows) {
           const target =

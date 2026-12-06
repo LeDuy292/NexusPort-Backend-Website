@@ -109,6 +109,9 @@ async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = 
     if (!booking.on_time) {
       throw fail('Xe đến ngoài khung giờ booking. Tài xế cần báo đến khu chờ và nhận lệnh gọi của điều độ.');
     }
+    if (!await admission.automaticEnabled(transaction)) {
+      throw fail('Tạm dừng cấp lệnh tự động. Chờ điều độ cấp lệnh vào cổng.');
+    }
     const [other] = await read(`SELECT 1 FROM bookings b WHERE b.id<>:bookingId
       AND (b.driver_id=:driverId OR b.truck_id=:truckId)
       AND (EXISTS(SELECT 1 FROM gate_entry_orders e WHERE e.booking_id=b.id
