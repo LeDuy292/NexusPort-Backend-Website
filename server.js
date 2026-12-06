@@ -36,12 +36,10 @@ async function startServer() {
     const server = http.createServer(app);
     initSocket(server);
     const stopDispatchRealtime = startDispatchRealtime();
-    const stopBillingMail = require('./src/modules/carrier-billing/billing.mail').start();
     startDamageSlaWorker(60000);
     startEportDocCheckWorker();
     server.on('close', () => {
       stopDispatchRealtime();
-      stopBillingMail();
       stopDamageSlaWorker();
       stopEportDocCheckWorker();
     });
