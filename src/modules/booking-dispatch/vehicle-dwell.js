@@ -18,7 +18,7 @@ async function list({ view = 'active', page = '1' }) {
             COALESCE(d.vehicle_plate, b.vehicle_plate) AS "vehiclePlate",
             d.entered_at AS "enteredAt", d.deadline_at AS "deadlineAt", d.exited_at AS "exitedAt",
             d.calculated_fee_vnd AS "calculatedFeeVnd", d.adjusted_fee_vnd AS "adjustedFeeVnd",
-            d.revision, r.reason AS "reviewReason"
+            d.rate_vnd AS "rateVnd", d.revision, r.reason AS "reviewReason"
      FROM vehicle_dwell_visits d
      JOIN bookings b ON b.id = d.booking_id
      LEFT JOIN vehicle_dwell_reviews r ON r.gate_in_id = d.gate_in_id AND r.revision = d.revision
