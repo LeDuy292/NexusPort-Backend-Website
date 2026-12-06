@@ -12,6 +12,19 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements, typ
 const safe = async (promise, fallback) => { try { return await promise; } catch (err) { console.warn('[Dispatcher] Truy vấn lỗi:', err.message); return fallback; } };
 const TZ = 'Asia/Ho_Chi_Minh';
 
+// Physical presence follows completed gate passages. Booking completion can happen
+// at the yard before the truck actually leaves through the gate.
+const IN_PORT_BOOKING = `EXISTS (
+  SELECT 1 FROM gate_transactions gin
+   WHERE gin.booking_id = b.id AND gin.gate_type = 'gate_in' AND gin.status = 'completed'
+     AND NOT EXISTS (
+       SELECT 1 FROM gate_transactions gout
+        WHERE gout.booking_id = b.id AND gout.gate_type = 'gate_out' AND gout.status = 'completed'
+          AND gout.checked_at >= gin.checked_at
+     )
+)`;
+
+
 async function getOverview() {
   const [taskStatus, taskQueue, recentDone, equipment, blocks, vehicles, arrivals, incidents, gateToday, bookingsToday, conflicts] = await Promise.all([
     safe(run(`SELECT "Status" AS status, count(*)::int AS n FROM yard_tasks WHERE "IsDeleted" = false GROUP BY 1`), []),
@@ -37,7 +50,7 @@ async function getOverview() {
                      COALESCE(b.vehicle_plate, t.plate_number) AS plate, COALESCE(b.driver_name, d.full_name) AS driver, b.appointment_start AS "appointmentStart",
                      ca.company_name AS carrier
                 FROM bookings b LEFT JOIN trucks t ON t.id = b.truck_id LEFT JOIN drivers d ON d.id = b.driver_id LEFT JOIN carriers ca ON ca.id = b.carrier_id
-               WHERE b.status::text = 'checked_in' ORDER BY b.updated_at DESC LIMIT 10`), []),
+               WHERE ${IN_PORT_BOOKING} ORDER BY b.updated_at DESC LIMIT 10`), []),
     safe(run(`SELECT b.id, b.booking_code AS code, b.booking_type::text AS type, b.status::text AS status, COALESCE(b.vehicle_plate, t.plate_number) AS plate,
                      COALESCE(b.driver_name, d.full_name) AS driver, b.appointment_start AS "appointmentStart", ca.company_name AS carrier
                 FROM bookings b LEFT JOIN trucks t ON t.id = b.truck_id LEFT JOIN drivers d ON d.id = b.driver_id LEFT JOIN carriers ca ON ca.id = b.carrier_id
@@ -157,7 +170,7 @@ async function getCameraMonitoring() {
         FROM bookings b
         LEFT JOIN trucks tr ON tr.id = b.truck_id
         LEFT JOIN drivers d ON d.id = b.driver_id
-       WHERE b.status::text = 'checked_in'
+       WHERE ${IN_PORT_BOOKING}
        ORDER BY b.updated_at DESC
        LIMIT 20
     `), []),
