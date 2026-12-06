@@ -1,6 +1,7 @@
 import { AppError } from '../../../shared/errors/app-error';
 import { DriverRouteRepository, DriverRouteRow, routeDestinationKey } from '../infrastructure/driver-route.repository';
 import { formatYardPosition, normalizeDestinationKey, normalizeYardPosition } from '../../../shared/yard/yard-position';
+import { isTienSaBlock } from '../../../shared/yard/tien-sa-map';
 import { ValidationError, ConflictError } from '../../../shared/errors/app-error';
 import { z } from 'zod';
 import { RouteTarget, SmartRoute } from '../domain/smart-route';
@@ -106,10 +107,19 @@ export class DriverRouteService {
       bay: row.reservationBay != null ? Number(row.reservationBay) : null,
       row: row.reservationRow != null ? Number(row.reservationRow) : null,
       tier: row.reservationTier != null ? Number(row.reservationTier) : null, source: 'reservation',
-    } : row.targetLocation?.trim() && (row.operationId || row.destinationSource === 'demo_admission') ? {
-      type: 'area', location: normalizeYardPosition(row.targetLocation.trim()), slotId: null,
-      block: null, zone: null, bay: null, row: null, tier: null, source: row.destinationSource === 'demo_admission' ? 'demo_admission' : 'operation',
-    } : null;
+    } : row.targetLocation?.trim() && (row.operationId || row.destinationSource === 'demo_admission') ? (() => {
+      // Vị trí dạng BLOCK.bay.row.tier (ví dụ A01.02.06.1) không có slot khớp: tách ra block/bay/row/tier để vẫn vẽ được đường đi trên mặt bằng.
+      const location = normalizeYardPosition(row.targetLocation!.trim());
+      const parts = /^([A-Z][A-Z0-9]*)\.(\d+)\.(\d+)\.(\d+)$/i.exec(location);
+      const source = row.destinationSource === 'demo_admission' ? 'demo_admission' : 'operation';
+      return parts && isTienSaBlock(parts[1].toUpperCase()) ? {
+        type: 'slot' as const, location, slotId: null, block: parts[1].toUpperCase(), zone: null,
+        bay: Number(parts[2]), row: Number(parts[3]), tier: Number(parts[4]), source,
+      } : {
+        type: 'area' as const, location, slotId: null,
+        block: null, zone: null, bay: null, row: null, tier: null, source,
+      };
+    })() : null;
     const arrived = normalizeDestinationKey(row.destinationKey) === routeDestinationKey(row) ? row.arrivedAt ?? null : null;
     // Tài xế không xác nhận tình trạng container: sẵn sàng ra cổng khi đã đến điểm giao nhận và bãi đã hoàn tất mọi thao tác của booking.
     const readyForExit = !!arrived && !!row.yardCompletedAt && (row.yardOpenTasks ?? 0) === 0 && row.bookingStatus !== 'completed';
