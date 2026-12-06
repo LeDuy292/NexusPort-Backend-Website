@@ -120,18 +120,17 @@ public sealed partial class ServiceDraftService
         {
             try
             {
-                rows = DemoCustoms(await Rows("""
-                    SELECT v.id AS "sourceContainerId",c.status::text AS "physicalStatus",t.size::text AS "typeSize",
+                rows = DemoCustoms(await Rows(ImportEdoLinesCte + """
+                    SELECT l.line_id AS "sourceContainerId",COALESCE(c.status::text,'available') AS "physicalStatus",t.size::text AS "typeSize",
                         t.category::text AS "typeCategory",NULL::boolean AS "customsCleared",
-                        (v.id::text ~ '^e911110[01]-' AND c.container_no LIKE 'DEMU%'
-                         AND to_jsonb(v)->>'source_reference' IN ('DEMO-EPORT-IMPORT-20261111','DEMO-EPORT-IMPORT-20261111-CARRIER01')) AS "isDemoSource",
-                        (v.visit_status='active' AND v.started_at IS NOT NULL AND v.completed_at IS NULL) AS "hasYardStay"
-                    FROM container_visits v JOIN containers c ON c.id=v.container_id
-                    JOIN container_types t ON t.id=c.container_type_id
-                    JOIN container_declarations d ON d.id=v.declaration_id AND d.container_id=v.container_id
-                    WHERE v.id=ANY(@p0)
-                    ORDER BY v.id
-                    """, ct, ids));
+                        false AS "isDemoSource",
+                        true AS "hasYardStay"
+                    FROM l
+                    LEFT JOIN containers c ON upper(c.container_no)=l.container_no
+                    LEFT JOIN container_types t ON t.id=c.container_type_id
+                    WHERE l.line_id=ANY(@p1)
+                    ORDER BY l.line_id
+                    """, ct, company, ids));
             }
             catch {}
         }
