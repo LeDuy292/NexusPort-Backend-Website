@@ -251,7 +251,7 @@ router.patch(
  * /api/driver/trips/{id}/gate-out:
  *   patch:
  *     tags: [Driver Trips]
- *     summary: "Bước 7: Xác nhận Gate Out (Container Delivered → Gate Out Completed)"
+ *     summary: "Bước 7: Xác nhận Gate Out (Container Delivered → Completed)"
  *     security:
  *       - bearerAuth: []
  */
@@ -260,22 +260,6 @@ router.patch(
   authenticate,
   authorize('Driver', 'Administrator'),
   ctrl.gateOut
-);
-
-/**
- * @openapi
- * /api/driver/trips/{id}/return-vehicle:
- *   patch:
- *     tags: [Driver Trips]
- *     summary: "Bước 8: Xác nhận trả xe và hoàn thành chuyến (Gate Out Completed → Completed)"
- *     security:
- *       - bearerAuth: []
- */
-router.patch(
-  '/driver/trips/:id/return-vehicle',
-  authenticate,
-  authorize('Driver', 'Administrator'),
-  ctrl.returnVehicle
 );
 
 // ── Admin / Dispatcher Routes (/api/trips) ────────────────────────────────────

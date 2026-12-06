@@ -138,10 +138,10 @@ describe('NXP-137: Driver Transport Trip Full Lifecycle & Status Transitions', (
     expect(res.body.data.trip.sealNo).toBe('SEAL-VN-998811');
     expect(res.body.data.trip.containerCondition).toBe('Nguyên chì - Tốt');
     expect(res.body.data.trip.recipientName).toBe('Trần Văn Bãi (Yard Operator)');
-    expect(res.body.data.trip.nextStep).toBe('Gate Out Completed');
+    expect(res.body.data.trip.nextStep).toBe('Completed');
   });
 
-  it('Step 7: Driver confirms Gate Out (Container Delivered → Gate Out Completed)', async () => {
+  it('Step 7: Driver confirms Gate Out (Container Delivered → Completed)', async () => {
     const res = await request(app)
       .patch(`/api/driver/trips/${tripId}/gate-out`)
       .set('Authorization', `Bearer ${driverToken}`)
@@ -149,20 +149,10 @@ describe('NXP-137: Driver Transport Trip Full Lifecycle & Status Transitions', (
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.data.trip.status).toBe('Gate Out Completed');
-    expect(res.body.data.trip.nextStep).toBe('Vehicle Returned');
-  });
-
-  it('Step 8: Driver returns vehicle and completes trip (Gate Out Completed → Completed)', async () => {
-    const res = await request(app)
-      .patch(`/api/driver/trips/${tripId}/return-vehicle`)
-      .set('Authorization', `Bearer ${driverToken}`)
-      .send({ note: 'Đã trả xe đầu kéo về bãi đỗ xe' });
-
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
     expect(res.body.data.trip.status).toBe('Completed');
     expect(res.body.data.trip.nextStep).toBeNull();
+    expect(res.body.data.trip.timeline.gateOut).toBeTruthy();
+    expect(res.body.data.trip.timeline.completed).toBe(res.body.data.trip.timeline.gateOut);
   });
 
   it('Verification: Trip history records all steps and timestamps', async () => {
@@ -185,8 +175,8 @@ describe('NXP-137: Driver Transport Trip Full Lifecycle & Status Transitions', (
     expect(recordedStatuses).toContain('In Transit');
     expect(recordedStatuses).toContain('Arrived at Yard');
     expect(recordedStatuses).toContain('Container Delivered');
-    expect(recordedStatuses).toContain('Gate Out Completed');
-    expect(recordedStatuses).toContain('Vehicle Returned');
+    expect(recordedStatuses).not.toContain('Gate Out Completed');
+    expect(recordedStatuses).not.toContain('Vehicle Returned');
     expect(recordedStatuses).toContain('Completed');
   });
 
