@@ -144,7 +144,7 @@ describe('NXP-114 Smart Route', () => {
     const route = await new DriverRouteService(repository, serviceFor()).get('driver-id', row.containerId);
     expect(route.target).toMatchObject({ type: 'area', location: 'INSPECTION', source: 'demo_admission' });
     expect(route.navigation?.status).toBe('available');
-    expect(route.journey).toMatchObject({ phase: 'to_yard', canArrive: true, canConfirmContainer: false });
+    expect(route.journey).toMatchObject({ phase: 'to_yard', canArrive: true });
     expect(route.destination).toBeNull();
   });
 

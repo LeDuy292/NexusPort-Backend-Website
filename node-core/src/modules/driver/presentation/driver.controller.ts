@@ -93,14 +93,6 @@ export class DriverController {
     } catch (error) { next(error); }
   };
 
-  confirm = async (req: DriverRequest, res: Response, next: NextFunction): Promise<void> => {
-    try {
-      if (!uuidPattern.test(req.params.containerId)) throw new ValidationError('Container ID không hợp lệ.');
-      res.setHeader('Cache-Control', 'no-store');
-      sendSuccess(res, await this.routeService.confirm(req.driverId!, req.params.containerId, req.body));
-    } catch (error) { next(error); }
-  };
-
   getAll = async (req: Request, res: Response): Promise<void> => {
     const items = await this.repository.findAll();
     sendSuccess(res, items);
@@ -133,7 +125,6 @@ export const createDriverRouter = (): Router => {
   router.get('/me/routes', authenticateDriver, controller.getMyRoutes);
   router.get('/me/routes/:containerId', authenticateDriver, controller.getMyContainerRoute);
   router.post('/me/routes/:containerId/progress', authenticateDriver, controller.arrive);
-  router.post('/me/routes/:containerId/confirm-container', authenticateDriver, controller.confirm);
   router.get('/me/destinations', authenticateDriver, controller.getMyDestinations);
   router.get('/', controller.getAll);
   router.get('/:id', controller.getById);
