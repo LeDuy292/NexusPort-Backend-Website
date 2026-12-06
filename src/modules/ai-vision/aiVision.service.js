@@ -649,7 +649,7 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
       findings.unshift({
         damageType: g.damageType,
         severity: g.severity,
-        reason: `YOLOv8 phát hiện ${g.count} vùng ${g.labelVi.toLowerCase()} (độ tin cậy ${Math.round(g.maxConf * 100)}%)`,
+        reason: `Phát hiện ${g.count} vị trí ${g.labelVi.toLowerCase()} (độ tin cậy ${Math.round(g.maxConf * 100)}%)`,
         matchedSignals: [g.labelVi],
         source: 'yolov8n-container-damage-v1',
       });
@@ -662,10 +662,10 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
 
   const summaryParts = [];
   if (detectedContainerNo) {
-    summaryParts.push(`AI OCR nhận diện mã container ${detectedContainerNo} (${primaryContainer?.valid ? 'hợp lệ ISO 6346' : 'cần kiểm tra check-digit'}).`);
+    summaryParts.push(`Nhận diện số container ${detectedContainerNo} (${primaryContainer?.valid ? 'đúng chuẩn mã container' : 'cần đối chiếu lại mã số'}).`);
   }
   if (detectedSealNo) {
-    summaryParts.push(`Ghi nhận số seal: ${detectedSealNo}.`);
+    summaryParts.push(`Ghi nhận số niêm phong (seal): ${detectedSealNo}.`);
   }
   if (yoloPrimary) {
     const detSummary = yoloDetections
@@ -673,12 +673,12 @@ async function inspectContainerCondition({ imageBase64, expectedContainerNo = ''
       .map((d) => `${d.labelVi} (${Math.round(d.confidence * 100)}%)`)
       .join(', ');
     summaryParts.push(
-      `Model YOLOv8 giám định vỏ container phát hiện ${yoloDetections.length} vùng hư hại: ${detSummary} (nhóm chính "${damageType}", mức độ ${severity === 'severe' ? 'Nặng' : severity === 'medium' ? 'Vừa' : 'Nhẹ'}).`
+      `Phát hiện ${yoloDetections.length} vị trí hư hại trên vỏ container: ${detSummary} (loại hư hại chính: "${damageType}", mức độ: ${severity === 'severe' ? 'Nặng' : severity === 'medium' ? 'Vừa' : 'Nhẹ'}).`
     );
   } else if (matchedRule) {
-    summaryParts.push(`Kết luận sơ bộ AI: ${matchedRule.label} (nhóm "${matchedRule.damageType}", mức độ ${severity === 'severe' ? 'Nặng' : severity === 'medium' ? 'Vừa' : 'Nhẹ'}).`);
+    summaryParts.push(`Nhận định sơ bộ: ${matchedRule.label} (loại hư hại: "${matchedRule.damageType}", mức độ: ${severity === 'severe' ? 'Nặng' : severity === 'medium' ? 'Vừa' : 'Nhẹ'}).`);
   } else {
-    summaryParts.push('Kết luận sơ bộ AI: Chưa ghi nhận dấu hiệu thủng, móp nặng hay rỉ sét rõ rệt trên khung hình; nhân viên hiện trường vui lòng kiểm tra trực quan và bổ sung mô tả nếu có hư hại nhỏ.');
+    summaryParts.push('Chưa phát hiện dấu hiệu thủng, móp nặng hay rỉ sét rõ rệt trên ảnh này. Nhân viên hiện trường vui lòng kiểm tra trực quan thêm các mặt khác và bổ sung mô tả nếu có trầy xước hoặc hư hại nhỏ.');
   }
 
   const overallConfidence = Number(
