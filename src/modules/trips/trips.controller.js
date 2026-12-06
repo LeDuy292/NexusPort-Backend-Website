@@ -117,25 +117,12 @@ async function deliverContainer(req, res, next) {
 
 /**
  * PATCH /api/driver/trips/:id/gate-out
- * Tài xế xác nhận Gate Out (Container Delivered → Gate Out Completed).
+ * Tài xế xác nhận Gate Out (Container Delivered → Completed).
  */
 async function gateOut(req, res, next) {
   try {
     const trip = await tripsService.confirmGateOut(req.params.id, req.user.id, req.body.note);
-    return res.status(200).json({ success: true, message: 'Đã Gate Out thành công.', data: { trip } });
-  } catch (err) {
-    handleError(err, res, next);
-  }
-}
-
-/**
- * PATCH /api/driver/trips/:id/return-vehicle
- * Tài xế xác nhận trả xe và hoàn thành chuyến (Gate Out Completed → Completed).
- */
-async function returnVehicle(req, res, next) {
-  try {
-    const trip = await tripsService.confirmVehicleReturn(req.params.id, req.user.id, req.body.note);
-    return res.status(200).json({ success: true, message: 'Chuyến đã hoàn thành. Cảm ơn bạn!', data: { trip } });
+    return res.status(200).json({ success: true, message: 'Đã Gate Out, chuyến đã hoàn thành.', data: { trip } });
   } catch (err) {
     handleError(err, res, next);
   }
@@ -233,7 +220,6 @@ module.exports = {
   arriveAtYard,
   deliverContainer,
   gateOut,
-  returnVehicle,
   getAllTrips,
   createTrip,
   getAnyTripById,
