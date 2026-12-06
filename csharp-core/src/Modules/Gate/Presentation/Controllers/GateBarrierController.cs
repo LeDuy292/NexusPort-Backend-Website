@@ -85,13 +85,14 @@ public class GateBarrierController(AppDbContext context, ICurrentUser user, IBoo
             else
             {
                 // Preserve the existing Node gate-out checks; a PASS OCR record alone is insufficient.
+                // The booking completes when the exit is recorded, so it is still checked_in here; the driver no longer confirms the container.
                 var ready=await context.Database.SqlQueryRaw<int>(@"SELECT count(*)::int AS ""Value"" FROM bookings b
-                  WHERE b.id={0} AND b.status::text='completed'
+                  WHERE b.id={0} AND b.status::text IN ('checked_in','completed')
                   AND EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed')
                   AND NOT EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_out' AND g.status='completed')
                   AND EXISTS(SELECT 1 FROM booking_containers bc WHERE bc.booking_id=b.id)
-                  AND NOT EXISTS(SELECT 1 FROM booking_containers bc WHERE bc.booking_id=b.id AND NOT EXISTS
-                    (SELECT 1 FROM container_confirmation_audits a WHERE a.booking_id=b.id AND a.container_id=bc.container_id))",booking.Id).SingleAsync(token);
+                  AND NOT EXISTS(SELECT 1 FROM yard_tasks y WHERE y.booking_id=b.id AND y.""IsDeleted""=false
+                    AND lower(y.""Status"") NOT IN ('completed','cancelled','canceled'))",booking.Id).SingleAsync(token);
                 if(ready!=1) throw new ValidationException("GateOut","Xe chưa đủ điều kiện ra cổng.");
             }
         }
