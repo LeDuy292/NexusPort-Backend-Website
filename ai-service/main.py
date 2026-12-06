@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from services.pipeline import SmartPortGatePipeline
 from services.esp32_controller import ESP32Controller
 from services.hardware_gate_service import HardwareGateService
+from services.container_damage_detector import ContainerDamageDetector
 
 # Khởi tạo dịch vụ phần cứng quản lý ESP32 và Camera
 camera_index = int(os.getenv("GATE_CAMERA_INDEX", os.getenv("GATE_CAMERA_IN", "0")))
@@ -71,6 +72,7 @@ async def allow_private_network(request, call_next):
 if hw_service.pipeline is None:
     hw_service.pipeline = SmartPortGatePipeline()
 pipeline = hw_service.pipeline
+damage_detector = ContainerDamageDetector()
 _cloud_no_hw = (
     os.getenv("DISABLE_HARDWARE_GATE", "").lower() == "true"
     or (bool(os.getenv("RAILWAY_ENVIRONMENT")) and os.getenv("ENABLE_HARDWARE_GATE", "").lower() != "true")
@@ -130,6 +132,11 @@ class SimulateRequest(BaseModel):
     lane_code: str = "LANE_01"
 
 
+class ContainerDamageInspectRequest(BaseModel):
+    image_base64: str
+    conf_threshold: Optional[float] = 0.25
+
+
 @app.get("/health")
 def health_check():
     """
@@ -147,6 +154,7 @@ def health_check():
         "service": "NexusPort AI Smart Gate",
         "models": {
             "license_plate_onnx": plate_model_exists,
+            "container_damage_onnx": damage_detector.available,
             "azure_vision_ocr": pipeline.ocr_service.azure_available
         }
     }
@@ -464,3 +472,23 @@ def simulate_gate_entry(request: SimulateRequest):
             "VehiclePlateImageUrl": None
         }
     }
+
+
+@app.post("/api/v1/inspect-container-damage")
+def inspect_container_damage(request: ContainerDamageInspectRequest):
+    """
+    Phát hiện và khoanh vùng hư hại vỏ container bằng model YOLOv8n ONNX tự huấn luyện
+    (5 lớp: DEFRAME, HOLE, MAJOR DENT, MINOR DENT, RUST).
+    """
+    try:
+        conf = float(request.conf_threshold if request.conf_threshold is not None else 0.25)
+        conf = max(0.1, min(0.95, conf))
+        result = damage_detector.detect_from_base64(
+            request.image_base64, conf_threshold=conf
+        )
+        return {"success": True, "data": result}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logging.exception("[inspect_container_damage] failed")
+        raise HTTPException(status_code=500, detail=f"Lỗi phân tích ảnh hư hại: {exc}")
