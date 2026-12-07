@@ -77,7 +77,7 @@ async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo =
            AND "IsDeleted" = false
            AND lower("Status") NOT IN ('completed', 'cancelled', 'canceled')`,
         { replacements: { bid: gin.booking_id, contNo }, transaction }
-      ).catch(() => {});
+      );
 
       // Chuyển transport_trips sang 'Container Delivered' -> App tài xế hiện bước tiếp theo: "Qua cổng ra (Gate Out)"
       const [trip] = await sequelize.query(`
@@ -103,7 +103,7 @@ async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo =
         );
 
         await sequelize.query(`
-          INSERT INTO trip_status_history (id, trip_id, from_status, to_status, changed_by, note, created_at)
+          INSERT INTO transport_trip_history (id, trip_id, from_status, to_status, changed_by, note, changed_at)
           VALUES (:hid, :tid, :fromSt, 'Container Delivered', :uid, :note, now())`,
           {
             replacements: {
@@ -115,7 +115,7 @@ async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo =
             },
             transaction,
           }
-        ).catch(() => {});
+        );
 
         updatedTrip = {
           id: trip.id,
