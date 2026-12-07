@@ -79,8 +79,8 @@ public class GateVerificationRecordConfiguration : IEntityTypeConfiguration<Gate
         builder.Property(x => x.VerificationTime)
             .HasColumnName("verified_at");
 
-        // Ignore unmapped fields
-        builder.Property(x => x.GateCode).HasColumnName("gate_code").HasMaxLength(50).IsRequired();
+        // Database cũ cho phép gate_code NULL: khai báo không bắt buộc để một dòng thiếu mã cổng không làm cả danh sách lỗi 500.
+        builder.Property(x => x.GateCode).HasColumnName("gate_code").HasMaxLength(50).IsRequired(false);
         builder.Property(x => x.BookingNumber).HasColumnName("booking_number");
         builder.Property(x => x.VehiclePlate).HasColumnName("vehicle_plate");
         builder.Property(x => x.DriverName).HasColumnName("driver_name");
