@@ -104,6 +104,16 @@ Times use local UI time and UTC API values; booking creation remains Pending.
 
 ## Migration and deployment
 
+When a Tiên Sa drawing/road graph changes while block geometry stays the same,
+run `node database/scripts/sync-current-yard-plan.cjs` to inspect the upgrade,
+then run it with `--apply` to synchronize the active map and block layout versions.
+The runner verifies all existing slot bounds, checks driver progress and live road
+restrictions, backs up affected state under `db-backups/`, and preserves every
+current container placement. It refuses geometry changes that need a relocation
+plan. It also checks schema prerequisites; the reviewed pending migration 085 is
+applied before the map update. Snapshot `terminalPlan.version` must match
+`node-core/src/shared/yard/tien-sa-plan.json` after synchronization.
+
 Apply `20261206_085_complete_trip_on_gate_out.sql` with the trip UI/API update.
 Completed physical Gate Out passages now complete the port trip and record the
 completion time at exit. Legacy `Gate Out Completed` / `Vehicle Returned` trips
