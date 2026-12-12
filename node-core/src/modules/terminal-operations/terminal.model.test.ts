@@ -3,6 +3,18 @@ const empty = (): Snapshot => ({ voyages: [],documents: [],manifests: [],contain
 const voyage = { id: 'v1',vessel_name: 'SHIP A',voyage_number: '026E',etd: '2026-12-11T16:30:00Z',eta: '2026-12-13T03:00:00Z',version: 1,status: 'Scheduled' };
 const ready = { id: 'c1',export_booking_id: 'b1',voyage_id: 'v1',container_no: 'MSCU6639871',status: 'GateIn',active: true,gate_in_at: '2026-12-10T00:00Z',port_status: 'Accepted',customs_cleared: true,vgm_kg: 20000,seal_number: 'S1',visit_id: 'visit1',position_id: 'p1',visit_status: 'active',physical_status: 'in_yard',booking_status: 'GateIn' };
 describe('Terminal daily overview and readiness', () => {
+  it('keeps import/export manifests and container lists isolated for each call', () => {
+    const manifests = [
+      { id:'mi',payload:{vesselName:'SHIP A',voyageNumber:'026E',direction:'IMPORT',containers:[{containerNumber:'IMPORT1'}]} },
+      { id:'me',payload:{vesselName:'SHIP A',voyageNumber:'026E',direction:'EXPORT',containers:[{containerNumber:'EXPORT1'}]} },
+      { id:'mb',payload:{vesselName:'SHIP B',voyageNumber:'026E',direction:'EXPORT',containers:[{containerNumber:'OTHER1'}]} },
+    ];
+    const calls = buildCalls({...empty(),voyages:[voyage],manifests});
+    expect(calls[0].importManifestIds).toEqual(['mi']); expect(calls[0].exportManifestIds).toEqual(['me']);
+    expect(calls[0].imports.map((c: any) => c.containerNumber)).toEqual(['IMPORT1']);
+    expect(calls[0].exports.map((c: any) => c.containerNumber)).toEqual(['EXPORT1']);
+    expect(calls[1].importManifestIds).toEqual([]); expect(calls[1].exports[0].containerNumber).toBe('OTHER1');
+  });
   it('uses Vietnam midnight for dates and parses local timestamps independent of host timezone', () => {
     expect(vnDay('2026-12-10T17:00:00Z')).toBe('2026-12-11');
     expect(vnDay('2026-12-11T17:00:00Z')).toBe('2026-12-12');
@@ -49,5 +61,17 @@ describe('Terminal daily overview and readiness', () => {
   it('does not attach ambiguous manifests to one of two owners with matching ship/voyage names', () => {
     const data={...empty(),voyages:[voyage,{...voyage,id:'v2'}],manifests:[{id:'m1',payload:{vesselName:'SHIP A',voyageNumber:'026E',direction:'EXPORT',containers:[{containerNumber:'MSCU6639871'}]}}]};
     const calls=buildCalls(data); expect(calls).toHaveLength(3); expect(calls[0].exports).toHaveLength(0); expect(calls[2].exportVoyageId).toBeNull();
+  });
+  it('keeps overdue export calls visible until departure and retains loaded cargo after departure', () => {
+    const data={...empty(),voyages:[voyage],containers:[ready],states:[{call_key:'export:v1',arrived_at:'2026-12-11T01:00:00Z'}]};
+    let calls=buildCalls(data);
+    expect(overview(calls,'2026-12-12').departures).toHaveLength(1);
+    expect(overview(calls,'2026-12-10').departures).toHaveLength(0);
+    data.containers=[{...ready,status:'Loaded',active:false}];
+    data.states=[{call_key:'export:v1',arrived_at:'2026-12-11T01:00:00Z',departed_at:'2026-12-12T02:00:00Z'} as any];
+    calls=buildCalls(data);
+    expect(overview(calls,'2026-12-12').departures[0].exports).toHaveLength(1);
+    expect(calls[0].exports[0].loadingStatus).toBe('DEPARTED');
+    expect(overview(calls,'2026-12-13').departures).toHaveLength(0);
   });
 });

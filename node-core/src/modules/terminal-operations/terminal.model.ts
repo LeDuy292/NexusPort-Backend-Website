@@ -48,7 +48,7 @@ export function buildCalls(data: Snapshot): Document[] {
     const state = data.states.find(s => s.call_key === key) || {};
     const call: Document = { key, vesselName: v.vesselName, voyageNumber: v.voyageNumber, berth: v.berth || v.terminal || null,
       eta: instant(v.eta), etd: instant(v.etd), arrivedAt: instant(state.arrived_at || v.ata), departedAt: instant(state.departed_at || v.atd),
-      sourceStatus: norm(v.status), version: state.version || 0, exportVoyageId: null, manifestIds: [], documentKeys: [], imports: [], exports: [] };
+      sourceStatus: norm(v.status), version: state.version || 0, exportVoyageId: null, manifestIds: [], importManifestIds: [], exportManifestIds: [], documentKeys: [], imports: [], exports: [] };
     groups.set(key, call); register(key, v.vesselName, v.voyageNumber); return call;
   };
   for (const v of data.voyages) {
@@ -71,7 +71,9 @@ export function buildCalls(data: Snapshot): Document[] {
     call.manifestIds.push(row.id); call.berth ||= m.berth || m.berthCode || null;
     call.eta ||= instant(m.eta); call.etd ||= instant(m.etd);
     const direction = norm(m.direction);
-    const target = direction === 'EXPORT' || direction === 'XUẤT KHẨU' ? call.exports : call.imports;
+    const isExport = direction === 'EXPORT' || direction === 'XUẤT KHẨU';
+    (isExport ? call.exportManifestIds : call.importManifestIds).push(row.id);
+    const target = isExport ? call.exports : call.imports;
     for (const c of manifestContainers(m)) {
       const number = norm(c.containerNumber || c.containerNo);
       if (!target.some((t: Document) => t.containerNumber === number)) target.push({ ...c, containerNumber: number, manifestId: row.id });
@@ -101,7 +103,13 @@ export function buildCalls(data: Snapshot): Document[] {
 }
 export function overview(calls: Document[], date: string) {
   const arrivals = calls.filter(c => vnDay(c.eta) === date || vnDay(c.arrivedAt) === date);
-  const departures = calls.filter(c => vnDay(c.etd) === date || vnDay(c.departedAt) === date);
+  // Keep overdue export work on the operations board until the vessel actually
+  // departs. Completion changes status; it never removes the cargo manifest.
+  const departures = calls.filter(c => {
+    const arrivalDay = vnDay(c.arrivedAt || c.eta), departureDay = vnDay(c.etd);
+    return departureDay === date || vnDay(c.departedAt) === date ||
+      (!c.departed && c.arrived && c.counts.exports > 0 && arrivalDay && arrivalDay <= date && (!departureDay || departureDay < date));
+  });
   const sum = (list: Document[], field: string) => list.reduce((n, c) => n + c.counts[field], 0);
   return { date, arrivals, departures, unscheduled: calls.filter(c => !c.eta && !c.etd && !c.departed),
     totals: { arrivals: arrivals.length, arrived: arrivals.filter(c => c.arrived).length, departures: departures.length, departed: departures.filter(c => c.departed).length,
