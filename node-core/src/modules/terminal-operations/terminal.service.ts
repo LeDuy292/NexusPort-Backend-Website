@@ -7,12 +7,13 @@ import { buildCalls, Document, overview, Snapshot } from './terminal.model';
 
 export type TerminalAction = { requestId: string; callKey: string; expectedVersion: number; action: 'arrive'|'load'|'exclude'|'depart'; containerIds: string[]; reason: string };
 export class TerminalOperationsService {
+  private overviewReads = new Map<string, { expires: number; promise: Promise<any> }>();
   constructor(private connect = getClient) {}
   private async snapshot(client: PoolClient): Promise<Snapshot> {
     // Static statements in one round trip; no user input is interpolated here.
     const statements = ['SELECT * FROM export_voyages ORDER BY etd,id',
       "SELECT doc_key,data FROM shipping_line_documents WHERE kind='VOYAGE' ORDER BY seq",
-      `SELECT id,payload FROM shipping_manifests WHERE payload->>'status' IN ('SENT_TO_PORT','PORT_APPROVED','DISCHARGING','RECONCILED') OR NULLIF(payload->>'sentToPortAt','') IS NOT NULL ORDER BY created_at,id`,
+      `SELECT id,payload - 'generatedBookings' - 'eportOrders' - 'history' - 'blGroups' AS payload FROM shipping_manifests WHERE payload->>'status' IN ('SENT_TO_PORT','PORT_APPROVED','DISCHARGING','RECONCILED') OR NULLIF(payload->>'sentToPortAt','') IS NOT NULL ORDER BY created_at,id`,
       'SELECT * FROM terminal_vessel_calls',
       `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
       c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot
@@ -32,8 +33,20 @@ export class TerminalOperationsService {
     return { voyages: results[0].rows, documents: results[1].rows, manifests: results[2].rows, states: results[3].rows, containers: results[4].rows };
   }
   async getOverview(date: string) {
-    const client = await this.connect();
-    try { return overview(buildCalls(await this.snapshot(client)), date); } finally { client.release(); }
+    const cached = this.overviewReads.get(date);
+    if (cached && cached.expires > Date.now()) return cached.promise;
+    const entry = { expires: Infinity, promise: null as any as Promise<any> };
+    entry.promise = (async () => {
+      const client = await this.connect();
+      try {
+        const result = overview(buildCalls(await this.snapshot(client)), date);
+        entry.expires = Date.now() + 3000;
+        return result;
+      } finally { client.release(); }
+    })().catch(error => { if (this.overviewReads.get(date) === entry) this.overviewReads.delete(date); throw error; });
+    this.overviewReads.set(date, entry);
+    if (this.overviewReads.size > 3) this.overviewReads.delete(this.overviewReads.keys().next().value!);
+    return entry.promise;
   }
   private async find(client: PoolClient, key: string) {
     const call = buildCalls(await this.snapshot(client)).find(c => c.key === key);
@@ -50,6 +63,7 @@ export class TerminalOperationsService {
     } finally { client.release(); }
   }
   async act(input: TerminalAction, actor: string) {
+    this.overviewReads.clear();
     const client = await this.connect();
     try {
       await client.query('BEGIN');
@@ -116,7 +130,7 @@ export class TerminalOperationsService {
       const result = { call: await this.find(client, call.key), affected: input.containerIds.length };
       await client.query(`INSERT INTO terminal_vessel_events(request_id,call_key,action,actor_id,payload,result) VALUES($1,$2,$3,$4,$5,$6)`, [input.requestId, call.key, input.action, actor, input, result]);
       await client.query('COMMIT'); return result;
-    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { this.overviewReads.clear(); client.release(); }
   }
   private async syncVoyage(client: PoolClient, call: Document, status: string, field: 'ata'|'atd') {
     await client.query(`UPDATE shipping_line_documents SET data=data || jsonb_build_object('status',$2::text,$3::text,now()),updated_at=now() WHERE kind='VOYAGE' AND doc_key=ANY($1::text[])`, [call.documentKeys, status, field]);

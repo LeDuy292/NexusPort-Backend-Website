@@ -80,6 +80,16 @@ current page. Navigation reuses the selected overview call in a session-scoped
 memory cache, preloads detail code on hover/focus, and refreshes server data in
 the background. Every mutation still validates fresh transactional state.
 
+Overview reads share a bounded three-second server cache, including concurrent
+requests. Vessel actions clear it before and after the transaction. Snapshot
+queries omit transport appointments and duplicate metadata that the vessel
+projection does not use. Authorization still runs for each request.
+
+Cards prioritize arrival calls with import cargo fully allocated and an assigned
+berth, or departure calls with all exports reconciled and imports discharged.
+Waiting calls follow; departed calls appear last. This priority concerns yard
+operations, and does not introduce a separate marine clearance workflow.
+
 The yard map stores block, module, row, tier and size in query parameters so F5
 restores the same view. Embedded map selectors keep their state locally.
 
