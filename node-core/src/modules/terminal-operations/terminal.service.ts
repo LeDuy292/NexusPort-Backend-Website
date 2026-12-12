@@ -12,7 +12,7 @@ export class TerminalOperationsService {
     // Static statements in one round trip; no user input is interpolated here.
     const statements = ['SELECT * FROM export_voyages ORDER BY etd,id',
       "SELECT doc_key,data FROM shipping_line_documents WHERE kind='VOYAGE' ORDER BY seq",
-      `SELECT id,payload FROM shipping_manifests WHERE payload->>'status' IN ('SENT_TO_PORT','PORT_APPROVED','DISCHARGING','RECONCILED') ORDER BY created_at,id`,
+      `SELECT id,payload FROM shipping_manifests WHERE payload->>'status' IN ('SENT_TO_PORT','PORT_APPROVED','DISCHARGING','RECONCILED') OR NULLIF(payload->>'sentToPortAt','') IS NOT NULL ORDER BY created_at,id`,
       'SELECT * FROM terminal_vessel_calls',
       `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
       c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot

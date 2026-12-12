@@ -96,5 +96,14 @@ integration('Terminal actions against PostgreSQL temporary fixtures', () => {
     await expect(service.act(action('load',4,[ids[1]]),actor)).rejects.toThrow('rời cảng');
     expect((await service.getCall(key)).history).toHaveLength(4);
     expect((await client.query("SELECT count(*)::int AS n FROM export_history WHERE event='Loaded'")).rows[0].n).toBe(2);
+    await client.query('INSERT INTO shipping_manifests(id,payload) VALUES($1,$2)',[randomUUID(),{
+      vesselName:'TEST VESSEL',voyageNumber:'TEST-026E',direction:'IMPORT',status:'ARCHIVED',sentToPortAt:new Date().toISOString(),
+      containers:[{containerNumber:'IMPORT-HISTORY',dischargeStatus:'IN_YARD'}],
+    }]);
+    const historical=await service.getCall(key);
+    expect(historical.departed).toBe(true);
+    expect(historical.exports).toHaveLength(3);
+    expect(historical.imports.map((c:any)=>c.containerNumber)).toEqual(['IMPORT-HISTORY']);
+    expect(historical.importManifestIds).toHaveLength(1);
   },180000);
 });

@@ -66,9 +66,22 @@ and progress filters survive the back link. The diagram shows daily flow counts
 and links to the existing yard map; it is a schematic, not a surveyed yard map.
 
 The original `/dispatcher/yard-discharge` remains reachable. Its component keeps
-its tally, putdown, allocation and override workflows. Only optional initial
-selection props were added so the overview can open the intended ship/voyage,
-including manifests grouped together by the old discharge page.
+its tally, putdown, allocation and override workflows. Scoped details reuse the
+overview's import list and refresh only those manifest IDs in parallel. They
+never fall back to every vessel and do not fetch the global yard-task list.
+Import/export manifest IDs are separate; an export-only call opens its loading
+page. Submitted manifests remain available after archival, and loaded inactive
+export rows remain visible after departure. Overdue export calls stay on the
+operations board until actual departure.
+
+Each vessel list shows five calls per page. Both cargo lists show ten containers
+per page. Export selection survives pagination, while select-all operates on the
+current page. Navigation reuses the selected overview call in a session-scoped
+memory cache, preloads detail code on hover/focus, and refreshes server data in
+the background. Every mutation still validates fresh transactional state.
+
+The yard map stores block, module, row, tier and size in query parameters so F5
+restores the same view. Embedded map selectors keep their state locally.
 
 ## Validation
 
