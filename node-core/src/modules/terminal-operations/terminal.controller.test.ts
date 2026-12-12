@@ -5,7 +5,7 @@ import { createTerminalOperationsRouter } from './terminal.controller';
 import { TerminalOperationsService } from './terminal.service';
 import { query } from '../../infrastructure/database/db';
 import { errorHandler } from '../../api/middleware/error.middleware';
-const request = require('supertest');
+import request from 'supertest';
 jest.mock('../../infrastructure/database/db',()=>({query:jest.fn(),getClient:jest.fn()}));
 jest.mock('../../shared/utils/logger',()=>({logger:{error:jest.fn(),warn:jest.fn(),info:jest.fn(),debug:jest.fn()}}));
 describe('Terminal staff API boundary',()=>{
