@@ -9,13 +9,15 @@ export type TerminalAction = { requestId: string; callKey: string; expectedVersi
 export class TerminalOperationsService {
   private overviewReads = new Map<string, { expires: number; promise: Promise<any> }>();
   constructor(private connect = getClient) {}
-  private async snapshot(client: PoolClient): Promise<Snapshot> {
+  private async snapshot(client: PoolClient, summary = false): Promise<Snapshot> {
     // Static statements in one round trip; no user input is interpolated here.
     const statements = ['SELECT * FROM export_voyages ORDER BY etd,id',
       "SELECT doc_key,data FROM shipping_line_documents WHERE kind='VOYAGE' ORDER BY seq",
       `SELECT id,payload - 'generatedBookings' - 'eportOrders' - 'history' - 'blGroups' AS payload FROM shipping_manifests WHERE payload->>'status' IN ('SENT_TO_PORT','PORT_APPROVED','DISCHARGING','RECONCILED') OR NULLIF(payload->>'sentToPortAt','') IS NOT NULL ORDER BY created_at,id`,
       'SELECT * FROM terminal_vessel_calls',
-      `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
+      summary ? `SELECT e.id,e.export_booking_id,e.container_no,e.status,e.active,b.voyage_id
+        FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
+        WHERE b.status NOT IN ('Cancelled','Rejected') ORDER BY e.container_no,e.id` : `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
       c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot
       FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
       JOIN containers c ON c.id=e.container_id
@@ -39,7 +41,16 @@ export class TerminalOperationsService {
     entry.promise = (async () => {
       const client = await this.connect();
       try {
-        const result = overview(buildCalls(await this.snapshot(client)), date);
+        const result = overview(buildCalls(await this.snapshot(client, true)), date);
+        const compact = (call: Document) => ({ key: call.key, vesselName: call.vesselName, voyageNumber: call.voyageNumber,
+          eta: call.eta, etd: call.etd, arrivedAt: call.arrivedAt, departedAt: call.departedAt,
+          arrived: call.arrived, departed: call.departed, status: call.status, version: call.version,
+          exportVoyageId: call.exportVoyageId, importManifestIds: call.importManifestIds,
+          counts: { ...call.counts, ready: undefined },
+          importsComplete: call.imports.every((c: Document) => ['IN_YARD','GATED_OUT','DELIVERED'].includes(c.dischargeStatus)), summary: true });
+        result.arrivals = result.arrivals.map(compact);
+        result.departures = result.departures.map(compact);
+        result.unscheduled = result.unscheduled.map(compact);
         entry.expires = Date.now() + 3000;
         return result;
       } finally { client.release(); }
