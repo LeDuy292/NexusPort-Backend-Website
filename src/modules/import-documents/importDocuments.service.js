@@ -89,9 +89,9 @@ function fromRow(r) {
 
 const json = (v) => (v === undefined || v === null ? null : JSON.stringify(v));
 
-async function companyIdOf(user) {
+async function companyIdOf(user, { transaction } = {}) {
   const [row] = await sequelize.query('SELECT carrier_id FROM carrier_users WHERE user_id = :id LIMIT 1', {
-    replacements: { id: user.id }, type: QueryTypes.SELECT,
+    replacements: { id: user.id }, type: QueryTypes.SELECT, transaction,
   });
   if (!row) throw httpError(403, 'Tài khoản chưa thuộc công ty vận tải nào.');
   return row.carrier_id;
@@ -113,8 +113,8 @@ async function loadFile(id, actor, { lock = false, transaction } = {}) {
   if (!row) throw httpError(404, 'Không tìm thấy hồ sơ hàng nhập.');
   // Chỉ tài khoản Transport company được gắn và Hãng tàu phụ trách mới xem và thao tác trên hồ sơ
   if (isAdmin(actor)) return row;
-  if (isLine(actor) && (row.line_user_id === actor.id || await sameLine(row.line_user_id, actor.id))) return row;
-  if (isCompany(actor) && row.consignee_company_id && row.consignee_company_id === (await companyIdOf(actor))) return row;
+  if (isLine(actor) && (row.line_user_id === actor.id || await sameLine(row.line_user_id, actor.id, { transaction }))) return row;
+  if (isCompany(actor) && row.consignee_company_id && row.consignee_company_id === (await companyIdOf(actor, { transaction }))) return row;
   throw httpError(404, 'Không tìm thấy hồ sơ hàng nhập.');
 }
 
@@ -257,11 +257,11 @@ async function receivePreAlert(preAlertId, actor) {
 }
 
 // Các tài khoản cùng một hãng tàu (shipping_line_accounts) dùng chung hồ sơ của hãng.
-async function sameLine(ownerUserId, actorId) {
+async function sameLine(ownerUserId, actorId, { transaction } = {}) {
   if (!ownerUserId) return false;
   const rows = await sequelize.query(
     'SELECT 1 FROM shipping_line_accounts a JOIN shipping_line_accounts me ON me.shipping_line_id = a.shipping_line_id WHERE me.user_id = :me AND a.user_id = :owner LIMIT 1',
-    { replacements: { me: actorId, owner: ownerUserId }, type: QueryTypes.SELECT },
+    { replacements: { me: actorId, owner: ownerUserId }, type: QueryTypes.SELECT, transaction },
   );
   return rows.length > 0;
 }
@@ -730,48 +730,52 @@ function edoValidUntil(row) {
 }
 
 /** Đưa container của e-D/O vào danh sách hàng nhập của ePort: gắn B/L, hạn lệnh và quyền của công ty nhận hàng. */
-async function linkEdoToEportVisits(edo, companyId) {
+async function linkEdoToEportVisits(edo, companyId, { transaction } = {}) {
+  if (!transaction) return sequelize.transaction(t => linkEdoToEportVisits(edo, companyId, { transaction: t }));
   const nos = (edo.containers || []).map((c) => String(c.containerNumber || '').toUpperCase()).filter(Boolean);
   if (!nos.length) return 0;
-  try {
-    const [, meta] = await sequelize.query(
-      `UPDATE container_visits v SET movement_type = 'vessel_discharge', data_status = 'verified', bl_booking_no = :bl,
+  const [, meta] = await sequelize.query(
+    `UPDATE container_visits v SET movement_type = 'vessel_discharge', data_status = 'verified', bl_booking_no = :bl,
               valid_to = (SELECT valid_until FROM delivery_orders WHERE do_number = :doNo), updated_at = now()
          FROM containers c WHERE c.id = v.container_id AND UPPER(c.container_no) IN (:nos) AND v.visit_status = 'active' AND v.completed_at IS NULL`,
-      { replacements: { bl: edo.blNumber, doNo: edo.edoNumber, nos } },
-    );
-    if (companyId) {
-      await sequelize.query(
-        `INSERT INTO container_visit_access (container_visit_id, carrier_id)
+    { replacements: { bl: edo.blNumber, doNo: edo.edoNumber, nos }, transaction },
+  );
+  if (companyId) {
+    await sequelize.query(
+      `INSERT INTO container_visit_access (container_visit_id, carrier_id)
          SELECT v.id, :company FROM container_visits v JOIN containers c ON c.id = v.container_id
           WHERE UPPER(c.container_no) IN (:nos) AND v.visit_status = 'active' AND v.completed_at IS NULL ON CONFLICT DO NOTHING`,
-        { replacements: { company: companyId, nos } },
-      );
-    }
-    return meta?.rowCount || 0;
-  } catch (err) {
-    console.warn('[ImportDocuments] Không liên kết được e-D/O với danh sách ePort:', err.message);
-    return 0;
+      { replacements: { company: companyId, nos }, transaction },
+    );
   }
+  return meta?.rowCount || 0;
 }
 
 async function issueDo(id, options = {}, actor) {
   needLine(actor);
-  const row = await loadFile(id, actor);
-  requireStatus(row, STATUS.RELEASE_VERIFIED);
-  const [company] = row.consignee_company_id
-    ? await sequelize.query('SELECT tax_code AS "taxCode" FROM carriers WHERE id = :id', { replacements: { id: row.consignee_company_id }, type: QueryTypes.SELECT }).catch(() => [])
-    : [];
-  const edo = await shippingLineService.issueEdo({
-    blNumber: row.bl_number, validUntil: options.validUntil || edoValidUntil(row), freeTimeDays: options.freeTimeDays || row.notice?.freeTime?.demDays, notes: options.notes,
-    pickupDepot: row.notice?.stockLocation, consigneeTaxCode: company?.taxCode, consigneeCompanyId: row.consignee_company_id,
-  }, actor.username);
-  await linkEdoToEportVisits(edo, row.consignee_company_id)
-  await sequelize.query(`UPDATE import_shipments SET status = 'DO_ISSUED', do_number = :n, version = version + 1, updated_at = now() WHERE id = :id`, { replacements: { id, n: edo.edoNumber } });
+  const { row, edo } = await sequelize.transaction(async transaction => {
+    const row = await loadFile(id, actor, { lock: true, transaction });
+    if (row.status === STATUS.DO_ISSUED && row.do_number) {
+      const existing = await repo.findDo(row.do_number, { transaction });
+      if (!existing) throw httpError(409, 'Không tìm thấy D/O đã phát hành. Cần đối soát hồ sơ.');
+      return { row, edo: existing };
+    }
+    requireStatus(row, STATUS.RELEASE_VERIFIED);
+    const [company] = row.consignee_company_id
+      ? await sequelize.query('SELECT tax_code AS "taxCode" FROM carriers WHERE id = :id', { replacements: { id: row.consignee_company_id }, type: QueryTypes.SELECT, transaction })
+      : [];
+    const edo = await shippingLineService.issueEdo({
+      blNumber: row.bl_number, validUntil: options.validUntil || edoValidUntil(row), freeTimeDays: options.freeTimeDays || row.notice?.freeTime?.demDays, notes: options.notes,
+      pickupDepot: row.notice?.stockLocation, consigneeTaxCode: company?.taxCode, consigneeCompanyId: row.consignee_company_id,
+    }, actor.username, { transaction });
+    await linkEdoToEportVisits(edo, row.consignee_company_id, { transaction });
+    await sequelize.query(`UPDATE import_shipments SET status = 'DO_ISSUED', do_number = :n, version = version + 1, updated_at = now() WHERE id = :id`, { replacements: { id, n: edo.edoNumber }, transaction });
+    if (row.bl_type === 'Original') {
+      await recordDocumentEvent({ direction: 'IMPORT', fileRef: row.bl_number, documentType: 'BL', action: 'ACCOMPLISHED', actor, note: 'Bản B/L gốc đã thu hồi được đánh dấu hết hiệu lực, không thể dùng lại.' }, { transaction });
+    }
+    return { row, edo };
+  });
   await notifyDoIssued({ blNumber: row.bl_number, companyId: row.consignee_company_id, edo, containers: row.containers, stockLocation: row.notice?.stockLocation });
-  if (row.bl_type === 'Original') {
-    await recordDocumentEvent({ direction: 'IMPORT', fileRef: row.bl_number, documentType: 'BL', action: 'ACCOMPLISHED', actor, note: 'Bản B/L gốc đã thu hồi được đánh dấu hết hiệu lực, không thể dùng lại.' });
-  }
   return { ...(await get(id, actor)), edo };
 }
 
