@@ -14,6 +14,7 @@
     "dev:aiservice": "cd ai-service && .venv\\Scripts\\python.exe -m uvicorn main:app --reload --host 0.0.0.0 --port 8000",
     "dev:csharp": "powershell -NoProfile -ExecutionPolicy Bypass -File csharp-core/run.ps1",
     "test": "jest --runInBand --forceExit --detectOpenHandles",
+    "test:integration": "jest tests/integration --runInBand --forceExit",
     "openapi:check": "jest tests/openapi.contract.test.js --runInBand --forceExit",
     "test:coverage": "jest --runInBand --forceExit --detectOpenHandles --coverage",
     "seed": "node src/scripts/seed.js",
