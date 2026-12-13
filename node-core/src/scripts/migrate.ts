@@ -3,7 +3,7 @@ import { readdir, readFile } from 'fs/promises';
 import { resolve } from 'path';
 import pool from '../infrastructure/database/db';
 import { connectWithCapacityRetry } from '../infrastructure/database/connection-capacity';
-const { pendingMigrations, applyMigration } = require('../../../database/scripts/migration-state.cjs');
+import { pendingMigrations, applyMigration } from '../../../database/scripts/migration-state.cjs';
 
 export async function main() {
   let lastNotice = 0;
