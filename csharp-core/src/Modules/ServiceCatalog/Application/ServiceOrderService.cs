@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
 using NpgsqlTypes;
 using NexusPort.Infrastructure.Authentication;
@@ -12,7 +13,7 @@ using NexusPort.Modules.ServiceCatalog.Domain;
 namespace NexusPort.Modules.ServiceCatalog.Application;
 
 /// <summary>Mutable handling/settlement with immutable confirmed prices and append-only history.</summary>
-public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser user, IPayOsGateway gateway)
+public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser user, IPayOsGateway gateway, IConfiguration configuration)
 {
     private static object[] Args(params object?[] args) => args.Select((value, i) => (object)(value == null
         ? new NpgsqlParameter("p" + i, NpgsqlDbType.Unknown) { Value = DBNull.Value }
@@ -94,6 +95,18 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
             EXISTS(SELECT 1 FROM containers xc WHERE upper(xc.container_no)=upper(cs->>'containerNumber') AND xc.left_at IS NOT NULL AND xc.left_at>d.created_at)
             OR EXISTS(SELECT 1 FROM gate_transactions xg WHERE upper(xg.container_number)=upper(cs->>'containerNumber') AND xg.gate_type='gate_out' AND xg.status='completed' AND xg.checked_at>d.created_at)
             OR EXISTS(SELECT 1 FROM export_booking_containers xe WHERE upper(xe.container_no)=upper(cs->>'containerNumber') AND xe.loaded_at IS NOT NULL AND xe.loaded_at>d.created_at)))) AS "isCompleted",
+        EXISTS(
+          SELECT 1 FROM jsonb_array_elements(d.container_snapshots) cs
+          JOIN gate_transactions xg ON upper(xg.container_number)=upper(cs->>'containerNumber')
+          WHERE xg.gate_type='gate_in' AND xg.status='completed' AND xg.checked_at>d.created_at) AS "hasGateIn",
+        (SELECT jsonb_build_object(
+            'id', rf.id, 'amount', rf.amount, 'currency', rf.currency, 'status', rf.status,
+            'reason', rf.reason, 'bankName', rf.bank_name, 'bankAccountNumber', rf.bank_account_number,
+            'bankAccountHolder', rf.bank_account_holder, 'recipientEmail', rf.recipient_email,
+            'bankTransferRef', rf.bank_transfer_ref, 'adminNote', rf.admin_note,
+            'requestedAt', rf.requested_at, 'cancelApprovedAt', rf.cancel_approved_at,
+            'bankSubmittedAt', rf.bank_submitted_at, 'processedAt', rf.processed_at)
+          FROM eport_service_refunds rf WHERE rf.draft_id=d.id ORDER BY rf.requested_at DESC LIMIT 1) AS refund,
         CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN bill.total ELSE r.total END AS total,r.currency,
         COALESCE(r.snapshot->>'pricingMode','LEGACY') AS "pricingMode",
         CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN CASE WHEN o.status IN ('CANCELLED','REJECTED') THEN o.status WHEN bill.id IS NULL THEN 'AWAITING' ELSE 'PUBLISHED' END ELSE 'LEGACY' END AS "pricingStatus",
@@ -134,8 +147,14 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
         var payment = S(row, "paymentStatus");
         var reviewRequired = row["paymentReviewRequired"]?.GetValue<bool>() == true;
         var unsettled = payment is not ("PENDING" or "PAID") && !reviewRequired;
+        var hasGateIn = row["hasGateIn"]?.GetValue<bool>() == true;
+        var isCompleted = row["isCompleted"]?.GetValue<bool>() == true;
+        var refundStatus = row["refund"]?["status"]?.GetValue<string>() ?? "";
+        var hasActiveRefund = refundStatus is "CANCEL_REQUESTED" or "AWAITING_BANK_INFO" or "PENDING_TRANSFER" or "COMPLETED";
+        var canCancelUnpaidBeforeGateIn = payment != "PAID" && !reviewRequired && status is "DRAFT" or "CONFIRMED" or "PENDING_APPROVAL" or "RECEIVED" or "APPROVED" && !hasGateIn && !isCompleted;
+        var canCancelPaidBeforeGateIn = payment == "PAID" && status is "CONFIRMED" or "RECEIVED" or "APPROVED" && !hasGateIn && !isCompleted && !reviewRequired && !hasActiveRefund;
         if (company.HasValue && status == "DRAFT") result.AddRange(["EDIT", "REVIEW"]);
-        if (status is "DRAFT" or "CONFIRMED" or "PENDING_APPROVAL" && unsettled) result.Add("CANCEL");
+        if (canCancelUnpaidBeforeGateIn || canCancelPaidBeforeGateIn) result.Add("CANCEL");
         if (!company.HasValue)
         {
             if (status is "CONFIRMED" or "PENDING_APPROVAL") result.Add("RECEIVE");
@@ -259,14 +278,60 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
         }
         Require(row["version"]!.GetValue<int>() == input.ExpectedVersion, "Đơn vừa thay đổi. Tải lại và kiểm tra trạng thái trước khi thao tác.", 409, "SERVICE_ORDER_VERSION_CONFLICT");
         Require(AllowedActions(row, company).Contains(action), "Trạng thái hiện tại không cho phép thao tác này. Đơn đã tiếp nhận hoặc đang thanh toán cần được cảng xử lý.", 409, "SERVICE_ORDER_STATE_CONFLICT");
-        var active = await Rows("SELECT id FROM eport_service_payments WHERE draft_id=@p0 AND status IN ('PENDING','SUBMITTED','SUCCEEDED')", ct, id);
-        Require(action is not ("CANCEL" or "REJECT") || active.Count == 0, "Đơn có giao dịch đang xử lý hoặc đã thanh toán; cần đối soát trước khi hủy hoặc từ chối.", 409, "SERVICE_ORDER_PAYMENT_LOCKED");
+        var active = await Rows("SELECT id, status, amount, currency FROM eport_service_payments WHERE draft_id=@p0 AND status IN ('PENDING','SUBMITTED','SUCCEEDED') ORDER BY created_at DESC", ct, id);
+        var isPaidCancel = action == "CANCEL" && S(row, "paymentStatus") == "PAID";
+        if (isPaidCancel)
+        {
+            Require(row["hasGateIn"]?.GetValue<bool>() != true && row["isCompleted"]?.GetValue<bool>() != true,
+                "Đơn dịch vụ đã có container vào cổng (Gate-In) hoặc đã hoàn tất nên không thể yêu cầu hủy và hoàn tiền.", 409, "SERVICE_ORDER_ALREADY_GATE_IN");
+
+            var succeededPayment = active.FirstOrDefault(p => S(p, "status") == "SUCCEEDED");
+            var refundAmount = succeededPayment?["amount"]?.GetValue<decimal>() ?? row["total"]?.GetValue<decimal>() ?? 0m;
+            Require(refundAmount > 0, "Không xác định được số tiền cần hoàn.", 422, "SERVICE_REFUND_INVALID_AMOUNT");
+            var refundCurrency = succeededPayment != null && S(succeededPayment, "currency") != "" ? S(succeededPayment, "currency") : (S(row, "currency") != "" ? S(row, "currency") : "VND");
+            var paymentId = succeededPayment != null ? (Guid?)G(succeededPayment, "id") : null;
+            var refundId = Guid.NewGuid();
+            var defaultEmail = await ResolveRefundRecipientEmail(id, Actor, null, ct);
+
+            await Exec("UPDATE eport_service_order_states SET version=version+1,updated_at=now() WHERE draft_id=@p0", ct, id);
+            await Exec("""
+                INSERT INTO eport_service_refunds(
+                    id, draft_id, payment_id, carrier_id, amount, currency, status, reason, recipient_email, requested_by)
+                VALUES(@p0,@p1,@p2,@p3,@p4,@p5,'CANCEL_REQUESTED',@p6,NULLIF(@p7,''),@p8)
+                """, ct, refundId, id, paymentId, G(row, "carrierId"), refundAmount, refundCurrency, reason, defaultEmail ?? "", Actor);
+            await AddEvent(id, "CANCEL_REQUESTED", S(row, "status"), S(row, "status"), reason, ct, input.RequestId, fingerprint, new JsonObject
+            {
+                ["refundId"] = refundId.ToString(),
+                ["refundMethod"] = "BANK_TRANSFER",
+                ["refundAmount"] = refundAmount,
+                ["status"] = "CANCEL_REQUESTED"
+            });
+            var savedRefundOrder = OrderView(await OrderRow(id, company, ct), company);
+            await NotifyAdminsAsync(
+                $"Yêu cầu hủy & hoàn tiền đơn {S(savedRefundOrder, "number")}",
+                $"Doanh nghiệp {S(savedRefundOrder, "companyName")} gửi yêu cầu hủy đơn đã thanh toán {S(savedRefundOrder, "number")} (số tiền: {refundAmount:N0} VNĐ). Lý do: {reason}",
+                ct);
+            await tx.CommitAsync(ct);
+            return savedRefundOrder;
+        }
+        if (action == "CANCEL")
+        {
+            Require(row["hasGateIn"]?.GetValue<bool>() != true && row["isCompleted"]?.GetValue<bool>() != true,
+                "Đơn dịch vụ đã có container vào cổng (Gate-In) hoặc đã hoàn tất nên không thể hủy.", 409, "SERVICE_ORDER_ALREADY_GATE_IN");
+            if (active.Any(p => S(p, "status") is "PENDING" or "SUBMITTED"))
+                await Exec("UPDATE eport_service_payments SET status='CANCELLED', updated_at=now() WHERE draft_id=@p0 AND status IN ('PENDING','SUBMITTED')", ct, id);
+        }
+        else
+        {
+            Require(action != "REJECT" || active.Count == 0, "Đơn có giao dịch đang xử lý hoặc đã thanh toán; cần đối soát trước khi từ chối.", 409, "SERVICE_ORDER_PAYMENT_LOCKED");
+        }
         var next = action switch { "CANCEL" => "CANCELLED", "RECEIVE" => "RECEIVED", "APPROVE" => "APPROVED", _ => "REJECTED" };
         var documentReview = action == "APPROVE" && S(row, "flow") == "IMPORT" && row["content"]?["workflowVersion"]?.GetValue<int>() == 2;
         Require(!documentReview || input.SourceDocumentsChecked && evidence.Length >= 3,
             "Duyệt hàng nhập cần xác nhận đã đối chiếu DO/eDO, container, hiệu lực và quyền nhận hàng; ghi tham chiếu chứng từ làm căn cứ.", 422, "SERVICE_SOURCE_REVIEW_REQUIRED");
         var approval = action == "APPROVE" ? "APPROVED" : action == "REJECT" ? "REJECTED" : S(row, "approvalStatus");
         await Exec("UPDATE eport_service_order_states SET status=@p1,approval_status=@p2,version=version+1,updated_at=now() WHERE draft_id=@p0", ct, id, next, approval);
+        if (next == "CANCELLED") await ReleaseOrderResourcesOnCancel(id, row, ct);
         await AddEvent(id, action, S(row, "status"), next, reason, ct, input.RequestId, fingerprint,
             documentReview ? new JsonObject { ["sourceDocumentsChecked"] = true, ["sourceEvidenceReference"] = evidence,
                 ["verificationMethod"] = "PORT_MANUAL_DOCUMENT_REVIEW", ["customsClearanceGranted"] = false } : null);

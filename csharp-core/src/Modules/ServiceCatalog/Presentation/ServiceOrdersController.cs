@@ -81,6 +81,39 @@ public sealed class ServiceOrdersController(ServiceOrderService service) : Contr
             await service.ResendPaymentReceipt(id, ct);
             return new { success = true, message = "Đã gửi lại biên lai PDF qua email thành công!" };
         });
+    [HttpGet("refunds")]
+    [Authorize(Roles = "Administrator,Admin")]
+    public Task<IActionResult> Refunds([FromQuery] string? status = null, CancellationToken ct = default)
+        => Run(() => service.ListServiceRefunds(status, ct));
+    [HttpPost("refunds/{refundId:guid}/approve-cancel")]
+    [Authorize(Roles = "Administrator,Admin")]
+    [RequestSizeLimit(16 * 1024)]
+    public Task<IActionResult> ApproveRefundCancel(Guid refundId, ServiceRefundApproveCancelInput input, CancellationToken ct)
+        => Run(async () => await service.ApproveServiceRefundCancel(refundId, input, ct));
+    [HttpPost("{id:guid}/refund-bank-info")]
+    [Authorize(Roles = "Transport Company,Carrier,Carrier Staff")]
+    [RequestSizeLimit(16 * 1024)]
+    public Task<IActionResult> SubmitRefundBankInfo(Guid id, ServiceRefundBankInfoInput input, CancellationToken ct)
+        => Run(async () => await service.SubmitServiceRefundBankInfo(id, input, ct));
+    [HttpPost("refunds/{refundId:guid}/process")]
+    [Authorize(Roles = "Administrator,Admin")]
+    [RequestSizeLimit(16 * 1024)]
+    public Task<IActionResult> ProcessRefund(Guid refundId, ServiceRefundProcessInput input, CancellationToken ct)
+        => Run(async () => await service.ProcessServiceRefund(refundId, input, ct));
+    [HttpPost("refunds/{refundId:guid}/payos-qr")]
+    [Authorize(Roles = "Administrator,Admin")]
+    public Task<IActionResult> CreateRefundPayOsQr(Guid refundId, CancellationToken ct)
+        => Run(() => service.CreateRefundPayOsQr(refundId, ct));
+    [HttpPost("refunds/{refundId:guid}/payos-sync")]
+    [Authorize(Roles = "Administrator,Admin")]
+    [RequestSizeLimit(16 * 1024)]
+    public Task<IActionResult> SyncRefundPayOs(Guid refundId, ServiceRefundPayOsSyncInput input, CancellationToken ct)
+        => Run(() => service.SyncRefundPayOs(refundId, input, ct));
+    [HttpPost("refunds/{refundId:guid}/payout")]
+    [Authorize(Roles = "Administrator,Admin")]
+    [RequestSizeLimit(16 * 1024)]
+    public Task<IActionResult> ExecuteRefundPayout(Guid refundId, [FromBody] ServiceRefundApproveCancelInput? input, CancellationToken ct)
+        => Run(() => service.ExecuteRefundPayOsPayout(refundId, input?.AdminNote, ct));
     [AllowAnonymous]
     [HttpPost("payments/payos/webhook")]
     [RequestSizeLimit(32 * 1024)]
