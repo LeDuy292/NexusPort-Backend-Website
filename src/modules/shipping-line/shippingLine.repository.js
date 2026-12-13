@@ -228,14 +228,14 @@ async function listBls() {
   return rows.map(blFromRow);
 }
 
-async function findBl(idOrNumber) {
+async function findBl(idOrNumber, { transaction } = {}) {
   const raw = String(idOrNumber || '').trim();
   if (!raw) return null;
   const [rows] = await sequelize.query(
     `SELECT * FROM bills_of_lading
       WHERE id = :raw OR upper(regexp_replace(bl_number, '\\s+', '', 'g')) = :clean
       ORDER BY (status = 'CANCELLED'), created_at DESC LIMIT 1`,
-    { replacements: { raw, clean: norm(raw) } },
+    { replacements: { raw, clean: norm(raw) }, transaction },
   );
   return blFromRow(rows[0]);
 }
@@ -269,17 +269,17 @@ async function updateBl(id, patch, opts) {
 }
 
 // ── API cho e-D/O ──────────────────────────────────────────────────────────────
-async function listDos() {
-  const [rows] = await sequelize.query(`SELECT * FROM delivery_orders ORDER BY COALESCE(issued_date, created_at) DESC`);
+async function listDos({ transaction } = {}) {
+  const [rows] = await sequelize.query(`SELECT * FROM delivery_orders ORDER BY COALESCE(issued_date, created_at) DESC`, { transaction });
   return rows.map(doFromRow);
 }
 
-async function findDo(idOrNumber) {
+async function findDo(idOrNumber, { transaction } = {}) {
   const raw = String(idOrNumber || '').trim();
   if (!raw) return null;
   const [rows] = await sequelize.query(
     `SELECT * FROM delivery_orders WHERE id::text = :raw OR do_number = :raw LIMIT 1`,
-    { replacements: { raw } },
+    { replacements: { raw }, transaction },
   );
   return doFromRow(rows[0]);
 }
@@ -302,9 +302,9 @@ async function updateDo(id, patch, opts) {
   return doFromRow(await updateRow('delivery_orders', id, out, DO_JSON_COLS, opts));
 }
 
-async function nextDoNumber(prefix = 'EDO') {
+async function nextDoNumber(prefix = 'EDO', { transaction } = {}) {
   const year = new Date().getFullYear();
-  const [rows] = await sequelize.query(`SELECT nextval('delivery_order_number_seq') AS n`).catch(() => [[]]);
+  const [rows] = await sequelize.query(`SELECT nextval('delivery_order_number_seq') AS n`, { transaction });
   const n = rows[0]?.n || Date.now().toString().slice(-6);
   return `${prefix}-${year}-${String(n).padStart(5, '0')}`;
 }
