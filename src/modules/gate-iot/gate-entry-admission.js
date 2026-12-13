@@ -4,6 +4,7 @@ const { QueryTypes } = require('sequelize');
 const { sequelize } = require('../../config/database');
 const admission = require('../booking-dispatch/yard-admission');
 const { fail } = require('../booking-dispatch/dispatch.policy');
+const { requirePickupReady } = require('../booking-dispatch/pickup-readiness');
 
 const read = (sql, replacements, transaction) => sequelize.query(sql, {
   replacements, transaction, type: QueryTypes.SELECT, logging: false,
@@ -103,6 +104,7 @@ async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = 
       throw fail('Có nhiều booking khớp biển số. Cần điều độ xác định đúng chuyến.');
     }
     if (booking.held || booking.not_ready) throw fail('Chuyến đang chờ điều độ hoặc chưa sẵn sàng.');
+    await requirePickupReady(booking.id, transaction);
     if (booking.order_id) {
       return { bookingCode: booking.booking_code, orderId: booking.order_id, validUntil: booking.valid_until, source: booking.source };
     }
@@ -173,6 +175,7 @@ async function recordEntryPassage({ bookingId = null, driverUserId = null, sourc
         ? 'Bạn chưa có lệnh vào cổng còn hiệu lực. Hãy chờ điều độ gọi hoặc quét tại cổng.'
         : 'Không có xe nào đang được điều độ gọi vào cổng.', 409);
     }
+    await requirePickupReady(entry.booking_id, transaction);
     const [container] = await read(`SELECT ct.container_no FROM booking_containers bc JOIN containers ct ON ct.id=bc.container_id
       WHERE bc.booking_id=:bookingId ORDER BY ct.container_no LIMIT 1`, { bookingId: entry.booking_id }, transaction);
     const [tx] = await read(`INSERT INTO gate_transactions(id,booking_id,gate_id,driver_id,truck_id,gate_type,status,plate_number_detected,
