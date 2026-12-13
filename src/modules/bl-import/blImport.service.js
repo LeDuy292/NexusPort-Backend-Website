@@ -83,8 +83,12 @@ async function attachContainers(q, { bookingId, companyId, companyName, actorId,
         WHERE upper(ct.container_no) = :no ORDER BY d.created_at DESC LIMIT 1`,
       { company: companyId, no: c.containerNumber },
     );
-    const vgmVal = Number(c.grossWeightKg) > 0 ? Number(c.grossWeightKg) : 24000;
-    const sealVal = String(c.sealNumber || '').trim() || `SL-${String(c.containerNumber).slice(-5)}`;
+    const vgmVal = Number(c.grossWeightKg);
+    const sealVal = String(c.sealNumber || '').trim();
+    if (!Number.isFinite(vgmVal) || vgmVal <= 0 || !sealVal) {
+      undeclared.push(c.containerNumber);
+      continue;
+    }
     if (!decl) {
       // Container đã qua kiểm tra của hãng tàu: lập thiết bị & khai báo từ dữ liệu hãng tàu đã nhập.
       let [contRow] = await q('SELECT id FROM containers WHERE upper(container_no) = :no LIMIT 1', { no: c.containerNumber });
@@ -125,24 +129,7 @@ async function attachContainers(q, { bookingId, companyId, companyName, actorId,
       { booking: bookingId, cid: decl.container_id, did: decl.declaration_id, no: c.containerNumber, type: c.isoType || '40HC',
         seal: sealVal, vgm: vgmVal, cargoType: decl.cargo_type || 'general' },
     );
-    // Nếu container này được gắn cho một vận đơn xuất mới (chưa vào cổng), đặt lại trạng thái ban đầu trên bảng containers
-    // để tránh mang dữ liệu seal/khối lượng/trạng thái in_yard cũ của chuyến trước.
-    await q(
-      `UPDATE containers
-          SET status = 'expected'::container_status,
-              seal_no = NULL,
-              gross_weight_kg = NULL,
-              arrived_at = NULL,
-              left_at = NULL,
-              updated_at = now()
-        WHERE id = :cid RETURNING id`,
-      { cid: decl.container_id },
-    );
-    await q(
-      `UPDATE container_positions SET is_current = false, removed_at = now()
-        WHERE container_id = :cid AND is_current = true RETURNING id`,
-      { cid: decl.container_id },
-    );
+    // Commercial documents do not change physical state, active visits or yard positions.
     added.push(row.id);
   }
   const [count] = await q(
@@ -281,7 +268,7 @@ async function listBills(manifestId, actor) {
         { replacements: { nos: containers.map((c) => String(c.containerNumber).toUpperCase()) }, type: QueryTypes.SELECT },
       )).map((r) => r.no));
       const unusable = containers
-        .filter((c) => !registeredNos.has(String(c.containerNumber).toUpperCase()) || !(c.grossWeightKg > 0))
+        .filter((c) => !registeredNos.has(String(c.containerNumber).toUpperCase()) || !Number.isFinite(c.grossWeightKg) || !(c.grossWeightKg > 0) || !String(c.sealNumber || '').trim())
         .map((c) => c.containerNumber);
       if (unusable.length) {
         warnings.push(`Container chưa đăng ký thiết bị hoặc thiếu trọng lượng nên sẽ không dùng được để khai báo ePort: ${unusable.join(', ')}.`);
