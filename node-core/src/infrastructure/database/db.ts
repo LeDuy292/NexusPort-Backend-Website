@@ -32,7 +32,7 @@ const pool = new Pool({
   application_name: 'nexusport-node-core',
   max: Number(process.env.DB_POOL_MAX || 2),
   min: 0,
-  idleTimeoutMillis: 10000,
+  idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS || 60000),
   connectionTimeoutMillis: 10000,
   ...(isSslRequired ? { ssl: { rejectUnauthorized: false } } : {}),
 });
