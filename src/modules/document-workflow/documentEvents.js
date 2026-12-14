@@ -4,7 +4,8 @@ const { sequelize } = require('../../config/database');
 
 /**
  * Ghi một dòng lịch sử cho hồ sơ chứng từ (bảng shipment_document_events, chỉ ghi thêm).
- * Không ném lỗi ra ngoài: lỗi ghi lịch sử không được làm hỏng thao tác nghiệp vụ chính.
+ * Ghi độc lập: lỗi chỉ được log. Khi tham gia transaction, lỗi phải rollback
+ * cùng thao tác nghiệp vụ để không công nhận hồ sơ thiếu lịch sử.
  *
  * @param {Object} e
  * @param {'EXPORT'|'IMPORT'} e.direction
@@ -13,7 +14,7 @@ const { sequelize } = require('../../config/database');
  * @param {string} e.action
  * @param {Object} [e.actor]        { id, username, role } lấy từ req.user
  */
-async function recordDocumentEvent(e) {
+async function recordDocumentEvent(e, { transaction } = {}) {
   try {
     const actor = e.actor || {};
     await sequelize.query(
@@ -26,6 +27,7 @@ async function recordDocumentEvent(e) {
          :actorId, :actorUsername, :actorRole, :channel, CAST(:fieldChanges AS jsonb),
          :documentVersion, CAST(:snapshot AS jsonb), :note)`,
       {
+        transaction,
         replacements: {
           direction: e.direction,
           fileRef: String(e.fileRef),
@@ -45,6 +47,7 @@ async function recordDocumentEvent(e) {
       },
     );
   } catch (err) {
+    if (transaction) throw err;
     console.warn('[DocumentEvents] Không ghi được lịch sử:', err.message);
   }
 }

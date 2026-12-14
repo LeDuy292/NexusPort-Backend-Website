@@ -19,6 +19,8 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { Client } = require('pg');
+const { bootstrapSql, pendingMigrations, applyMigration } = require('./migration-state.cjs');
+const { verifySchema, readSnapshot } = require('./verify-schema.cjs');
 
 const BE_ROOT = path.resolve(__dirname, '..', '..');
 const BOOTSTRAP_SQL = path.join(BE_ROOT, 'database', 'bootstrap.sql');
@@ -42,7 +44,7 @@ async function main() {
   const withSeed = args.has('--with-seed');
 
   const dbUrl = resolveDatabaseUrl();
-  const isLocal = /localhost|127\.0\.0\.1/.test(dbUrl);
+  const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(dbUrl).hostname);
 
   if (forceReset && !isLocal && !args.has('--allow-remote-reset')) {
     throw new Error('Từ chối --force-reset trên DB remote. Nếu chắc chắn muốn xóa sạch, thêm cờ --allow-remote-reset.');
@@ -55,6 +57,7 @@ async function main() {
   await client.connect();
 
   try {
+    await client.query("SELECT pg_advisory_lock(hashtext('nexusport-schema-migrations'))");
     if (forceReset) {
       console.log('[db:init] Đang làm mới schema public (--force-reset)...');
       await client.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
@@ -66,54 +69,50 @@ async function main() {
         throw new Error(`Không tìm thấy file ${BOOTSTRAP_SQL}`);
       }
       console.log('[db:init] DB trống -> đang nạp cấu trúc chuẩn từ database/bootstrap.sql...');
-      const sql = fs.readFileSync(BOOTSTRAP_SQL, 'utf8')
-        .split(/\r?\n/)
-        .filter((line) => !line.startsWith('\\restrict ') && !line.startsWith('\\unrestrict '))
-        .join('\n');
-      await client.query(sql);
+      const sql = bootstrapSql(fs.readFileSync(BOOTSTRAP_SQL, 'utf8'));
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query('SET search_path TO public');
+        const snapshot = readSnapshot();
+        const problems = await verifySchema(client, snapshot, { checkMigrations: false });
+        if (problems.length) throw new Error(`Bootstrap khác schema snapshot: ${problems.join('; ')}`);
+        // The schema-only dump is already at this snapshot. Historical data
+        // migrations must not be replayed against its final tables/views.
+        for (const version of snapshot.migrations) {
+          await client.query('INSERT INTO nexusport_schema_versions(version,description) VALUES($1,$2) ON CONFLICT(version) DO NOTHING',
+            [version, `Verified bootstrap baseline from schema snapshot ${snapshot.exportedAt}`]);
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      }
       console.log('[db:init] Đã nạp bootstrap.sql thành công.');
     } else {
       console.log('[db:init] DB đã có cấu trúc cơ bản -> bỏ qua bootstrap.sql, kiểm tra migration mới...');
     }
 
     // Áp dụng các file migration chưa ghi nhận
-    let applied = new Set();
-    try {
-      const vers = (await client.query('SELECT version FROM nexusport_schema_versions')).rows;
-      for (const r of vers) {
-        const v = String(r.version || '').trim();
-        if (!v) continue;
-        applied.add(v);
-        const parts = v.split('_');
-        if (parts.length >= 2) applied.add(`${parts[0]}_${parts[1]}`);
-      }
-    } catch {
-      console.warn('[db:init] Chưa có bảng nexusport_schema_versions.');
-    }
+    const applied = new Set((await client.query('SELECT version FROM nexusport_schema_versions')).rows.map(r => r.version));
 
-    const files = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
+    const files = pendingMigrations(fs.readdirSync(MIGRATIONS_DIR), applied);
     let appliedCount = 0;
     for (const file of files) {
-      const base = file.replace(/\.sql$/, '');
-      const shortKey = base.split('_').slice(0, 2).join('_');
-      if (applied.has(base) || applied.has(shortKey)) continue;
-
       const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8');
       try {
-        await client.query(sql);
-        await client.query(
-          'INSERT INTO nexusport_schema_versions(version, description) VALUES ($1::varchar, $2::text) ON CONFLICT DO NOTHING',
-          [base, base]
-        );
+        await applyMigration(client, file, sql);
         appliedCount += 1;
         console.log(`  [OK] Migration ${file}`);
       } catch (err) {
         try { await client.query('ROLLBACK'); } catch {}
-        console.warn(`  [WARN] Bỏ qua ${file}: ${err.message}`);
+        throw new Error(`Migration ${file} thất bại: ${err.message}`, { cause: err });
       }
     }
     console.log(`[db:init] Hoàn tất migration mới: ${appliedCount} file.`);
   } finally {
+    await client.query('ROLLBACK').catch(() => {});
+    await client.query("SELECT pg_advisory_unlock(hashtext('nexusport-schema-migrations'))").catch(() => {});
     await client.end();
   }
 

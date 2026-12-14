@@ -1339,10 +1339,10 @@ class ShippingLineService {
   }
 
   // Luồng kiểm tra 4 điều kiện cốt lõi phát hành eDO (Eligibility Check)
-  async checkEdoEligibility(blNumber) {
+  async checkEdoEligibility(blNumber, { transaction } = {}) {
     const rawBl = (blNumber || '').trim();
     const cleanBlNo = rawBl.replace(/\s+/g, '').toUpperCase();
-    const bl = await repo.findBl(rawBl);
+    const bl = await repo.findBl(rawBl, { transaction });
 
     if (!bl) {
       return {
@@ -1451,7 +1451,7 @@ class ShippingLineService {
     }
 
     // ── KIỂM TRA 5: KIỂM SOÁT TRÙNG LẶP LỆNH GIAO HÀNG (eDO DUPLICATE CHECK) ──
-    const blEdos = (await repo.listDos()).filter(d => repo.norm(d.blNumber) === repo.norm(bl.blNumber));
+    const blEdos = (await repo.listDos({ transaction })).filter(d => repo.norm(d.blNumber) === repo.norm(bl.blNumber));
     const activeEdo = blEdos.find(d => d.status !== 'CANCELLED');
     const lastCancelledEdo = blEdos.find(d => d.status === 'CANCELLED');
     const isEdoNotDuplicate = !activeEdo;
@@ -1572,12 +1572,12 @@ class ShippingLineService {
   }
 
   // Luồng phát hành eDO
-  async issueEdo(payload, user = 'shipping01') {
+  async issueEdo(payload, user = 'shipping01', { transaction: parentTransaction } = {}) {
     const { blNumber, validUntil, containerNumbers, emptyReturnDepot, freeTimeDays, notes, pickupDepot, consigneeTaxCode, consigneeCompanyId } = payload;
     if (!blNumber) throw new Error('Số B/L là bắt buộc');
 
     // Kiểm tra điều kiện trước khi phát hành - Chặn 100% nếu chưa đạt
-    const check = await this.checkEdoEligibility(blNumber);
+    const check = await this.checkEdoEligibility(blNumber, { transaction: parentTransaction });
     if (!check.eligible) {
       if (check.isExport || check.bl?.direction !== 'IMPORT') {
         throw new Error(`TỪ CHỐI PHÁT HÀNH: Vận đơn ${blNumber} là vận đơn XUẤT KHẨU. Quy định hàng hải quốc tế quy định Lệnh giao hàng (D/O) CHỈ được phát hành ở chiều NHẬP KHẨU tại cảng đến, KHÔNG phát hành ở chiều xuất.`);
@@ -1592,7 +1592,7 @@ class ShippingLineService {
     }
 
     const bl = check.bl;
-    const edoNumber = await repo.nextDoNumber();
+    const edoNumber = await repo.nextDoNumber(undefined, { transaction: parentTransaction });
     const selectedContainers = (bl.containers || [])
       .filter(c => !containerNumbers || containerNumbers.includes(c.containerNumber))
       .map(c => ({
@@ -1624,7 +1624,7 @@ class ShippingLineService {
     };
 
     // Khóa dòng B/L để hai yêu cầu đồng thời không cùng phát hành được 2 lệnh còn hiệu lực
-    const saved = await repo.sequelize.transaction(async (transaction) => {
+    const persist = async (transaction) => {
       await repo.sequelize.query('SELECT id FROM bills_of_lading WHERE id = :id FOR UPDATE', {
         replacements: { id: bl.id }, transaction, type: QueryTypes.SELECT,
       });
@@ -1637,7 +1637,8 @@ class ShippingLineService {
         throw new Error(`TỪ CHỐI PHÁT HÀNH: Vận đơn ${bl.blNumber} đã có lệnh giao hàng điện tử ${dup.do_number} đang có hiệu lực.`);
       }
       return repo.insertDo(newEdo, { transaction });
-    });
+    };
+    const saved = parentTransaction ? await persist(parentTransaction) : await repo.sequelize.transaction(persist);
 
     await recordDocumentEvent({
       direction: 'IMPORT',
@@ -1647,7 +1648,7 @@ class ShippingLineService {
       toStatus: 'ISSUED',
       actor: { username: user },
       snapshot: saved,
-    });
+    }, { transaction: parentTransaction });
 
     return saved;
   }
@@ -1820,6 +1821,8 @@ class ShippingLineService {
 }
 
 // Chuyến tàu, manifest, cut-off và SI được lưu trong DB: xem shippingLine.state.js
-module.exports = wrapService(new ShippingLineService());
+// These methods use repository rows only. Hydrating the unrelated document
+// arrays would acquire another connection while the caller holds a transaction.
+module.exports = wrapService(new ShippingLineService(), { skip: ['checkEdoEligibility', 'issueEdo'] });
 module.exports.validateContainerNumberISO = validateContainerNumberISO;
 
