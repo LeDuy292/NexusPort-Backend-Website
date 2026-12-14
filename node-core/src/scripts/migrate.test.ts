@@ -62,9 +62,21 @@ describe('migration version tracking', () => {
     expect(release).toHaveBeenCalled();
   });
 
-  it('keeps the missing-version guard for other migrations', async () => {
+  it('also tracks migrations that omit their own ledger insert', async () => {
     (readdir as jest.Mock).mockResolvedValue(['20261206_080_yard_positions.sql']);
+    await main();
+    expect(recorded).toBe(true);
+    expect(query).toHaveBeenCalledWith('COMMIT');
+  });
+
+  it('rolls back if the full migration identity cannot be verified', async () => {
+    const execute = query.getMockImplementation()!;
+    query.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.startsWith('SELECT 1 FROM nexusport_schema_versions')) return {rows:[],rowCount:0};
+      return execute(sql, params);
+    });
     await expect(main()).rejects.toThrow('Migration did not record its version');
-    expect(recorded).toBe(false);
+    expect(query).not.toHaveBeenCalledWith('COMMIT');
+    expect(query).toHaveBeenCalledWith('ROLLBACK');
   });
 });
