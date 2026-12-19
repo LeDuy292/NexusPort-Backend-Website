@@ -717,6 +717,42 @@ class GateOutDeliveryService {
     yardReq.note = `Đã lập phiếu e-EIR ${referenceNo}. ${hasDamage ? 'Phát hiện hỏng vỏ: đã lưu ảnh hiện trường.' : 'Vỏ container tốt.'}`;
     await yardReq.save();
 
+    // 5b. Nếu có hư hỏng vỏ container ghi nhận ngay tại bước Chuẩn bị xuất cổng -> tạo báo cáo hư hỏng & tính phí chiều xuất (chống trùng trong 2h)
+    let damageCharge = null;
+    if (hasDamage && yardReq.container_id) {
+      try {
+        const sc = require('./yard-shifting-charges');
+        const existingUnpaid = await sc.unpaidForContainer(yardReq.container_id);
+        if (existingUnpaid.damageCount === 0) {
+          const firstDmg = Array.isArray(damageDetails) && damageDetails[0] ? damageDetails[0] : {};
+          const rawSev = String(firstDmg.severity || '').toLowerCase();
+          const sevApi = rawSev.includes('nghiêm') || rawSev.includes('critical') ? 'CRITICAL'
+            : rawSev.includes('nặng') || rawSev.includes('high') || rawSev.includes('severe') ? 'HIGH'
+              : rawSev.includes('nhẹ') || rawSev.includes('low') || rawSev.includes('light') ? 'LOW'
+                : 'MEDIUM';
+          const desc = String(firstDmg.description || remarks || 'Hư hỏng vỏ container phát hiện tại bước chuẩn bị xuất cổng').trim();
+          const incReport = await require('./yard-incidents').createReport(
+            { id: userId || null, fullName: termSign },
+            {
+              type: 'Hư hỏng container: Kiểm tra xuất cổng',
+              severity: sevApi,
+              location: yardReq.yard_slot ? `Ô bãi ${yardReq.yard_slot}` : 'Khu vực chuẩn bị xuất cổng',
+              containerNo: yardReq.container_id,
+              description: desc.length >= 5 ? desc : 'Hư hỏng vỏ container phát hiện tại bước chuẩn bị xuất cổng',
+              photos: Array.isArray(damagePhotos) ? damagePhotos.slice(0, 6) : [],
+              details: {
+                kind: 'CONTAINER_DAMAGE',
+                damageType: 'Kiểm tra xuất cổng',
+              },
+            },
+          );
+          damageCharge = incReport?.damageCharge || null;
+        }
+      } catch (err) {
+        console.warn('[EIR Issue] Không tạo được báo cáo/phí hư hỏng tự động:', err.message);
+      }
+    }
+
     // 6. Phát sự kiện Realtime thông báo cho Cổng và Driver
     const formatted = {
       id: yardReq.id,
@@ -742,7 +778,10 @@ class GateOutDeliveryService {
 
     return {
       success: true,
-      message: `Đã đối soát thực địa và phát hành thành công phiếu giao nhận e-EIR: ${referenceNo}. Slot bãi đã được giải phóng.`,
+      damageCharge,
+      message: damageCharge
+        ? `Đã phát hành e-EIR ${referenceNo} và tự động tính phí hư hỏng (${Number(damageCharge.amount).toLocaleString('vi-VN')} đ) gửi Công ty vận tải thanh toán trước khi xuất cổng.`
+        : `Đã đối soát thực địa và phát hành thành công phiếu giao nhận e-EIR: ${referenceNo}. Slot bãi đã được giải phóng.`,
       eir: {
         referenceNo,
         title: 'PHIẾU GIAO NHẬN CONTAINER ĐIỆN TỬ (e-EIR) - HƯỚNG RA',
