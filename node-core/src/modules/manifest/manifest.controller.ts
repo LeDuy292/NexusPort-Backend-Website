@@ -108,13 +108,15 @@ export function createManifestRouter(repository = new ManifestRepository()): Rou
       requireShippingLine(req);
       const q = String(req.query.q || '');
       const limit = Number(req.query.limit) || 20;
-      sendSuccess(res, await repository.searchAvailableContainers(q, limit));
+      const direction = String(req.query.direction || '').trim().toUpperCase() || undefined;
+      sendSuccess(res, await repository.searchAvailableContainers(q, limit, direction));
     } catch (e) { next(e); }
   });
   router.get('/container-lookup', async (req: ManifestRequest, res, next) => {
     try {
       requireShippingLine(req);
       const number = normalizeContainerNumber(String(req.query.containerNumber || ''));
+      const direction = String(req.query.direction || '').trim().toUpperCase() || undefined;
       if (!/^[A-Z]{3}[UJZ]\d{7}$/.test(number)) throw new ValidationError('Nhập đầy đủ số container gồm 11 ký tự.');
       if (!isValidIso6346(number)) throw new ValidationError('Số container sai chữ số kiểm tra ISO 6346. Vui lòng kiểm tra lại số container.');
       const identity = await repository.lookupContainer(number);
@@ -122,6 +124,11 @@ export function createManifestRouter(repository = new ManifestRepository()): Rou
         const busy = await repository.findBusyContainers([number]);
         const conflict = busy.get(number);
         if (conflict) throw new ConflictError(conflict.reason);
+        if (direction === 'IMPORT' || direction === 'EXPORT') {
+          const dirConflicts = await repository.findDirectionConflicts([number], direction);
+          const dirConflict = dirConflicts.get(number);
+          if (dirConflict) throw new ConflictError(dirConflict.reason);
+        }
       }
       sendSuccess(res, identity);
     } catch (e) { next(e); }
