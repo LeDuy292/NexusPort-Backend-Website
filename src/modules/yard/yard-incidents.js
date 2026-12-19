@@ -166,7 +166,7 @@ async function createReport(user, body = {}) {
   const report = await sign(row);
   try { emitToDispatchers('yard_incident:new', report); } catch { /* realtime không làm hỏng việc lưu báo cáo */ }
   await notifyDispatchers(report);
-  // Nếu là báo cáo hư hỏng container thuộc chiều xuất (dropoff) -> tự động tính phí hư hỏng & gửi về Transport Company thanh toán
+  // Nếu là báo cáo hư hỏng container thuộc chiều nhập (pickup) -> tự động tính phí hư hỏng & gửi về Transport Company thanh toán
   let damageCharge = null;
   try {
     damageCharge = await require('./yard-shifting-charges').createDamageChargeForIncident(row);
