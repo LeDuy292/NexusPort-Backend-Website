@@ -5,7 +5,6 @@ const { BOOKING_FIELDS } = require('../driver-bookings/driver-bookings.service')
 const { POLICY, fail, activeBooking, decorate, checkArrival, checkCall, expectedVersion } = require('./dispatch.policy');
 const { getNewManifestAppointment } = require('./manifest-appointment');
 const admission = require('./yard-admission');
-const { requirePickupReady } = require('./pickup-readiness');
 const { normalizeYardPosition } = require('../../utils/yard-position');
 const query = (sql, replacements = {}, transaction) => sequelize.query(sql, { replacements, transaction, type: QueryTypes.SELECT });
 
@@ -425,9 +424,6 @@ async function syncManifestGateBookings() {
             syncedContainerKeys.add(`${dir}:${contNo}`);
             syncedContainerKeys.add(contNo);
           }
-          // Quarantined legacy appointments retain their source/audit data but
-          // must not be recreated by either manifest or direct ePort fallback.
-          if (gb?.syncDisabled === true) continue;
 
           // Container có nhiều đơn mở: ưu tiên đơn mới nhất (activeByKey giữ đơn cập nhật gần nhất),
           // đơn cũ gắn sẵn trong booking chỉ dùng khi không còn đơn mới nào cho container này.
@@ -566,7 +562,6 @@ async function act(userId, role, bookingId, action, input = {}) {
       if (note.length > 500) throw fail('Hướng dẫn tối đa 500 ký tự.', 422);
       if (action === 'call') {
         checkCall(raw, now);
-        await requirePickupReady(bookingId, transaction);
         await admission.requireSpace(transaction);
         // Truck lock prevents two different drivers being called with the same truck.
         await query('SELECT id FROM trucks WHERE id=(SELECT truck_id FROM bookings WHERE id=:bookingId) FOR UPDATE', {bookingId}, transaction);
