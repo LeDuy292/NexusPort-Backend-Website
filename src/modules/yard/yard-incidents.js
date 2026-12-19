@@ -166,7 +166,14 @@ async function createReport(user, body = {}) {
   const report = await sign(row);
   try { emitToDispatchers('yard_incident:new', report); } catch { /* realtime không làm hỏng việc lưu báo cáo */ }
   await notifyDispatchers(report);
-  return report;
+  // Nếu là báo cáo hư hỏng container thuộc chiều xuất (dropoff) -> tự động tính phí hư hỏng & gửi về Transport Company thanh toán
+  let damageCharge = null;
+  try {
+    damageCharge = await require('./yard-shifting-charges').createDamageChargeForIncident(row);
+  } catch (err) {
+    console.warn('[YardIncident] Không tạo được phí hư hỏng container:', err.message);
+  }
+  return damageCharge ? { ...report, damageCharge } : report;
 }
 
 async function listReports({ status, limit } = {}) {

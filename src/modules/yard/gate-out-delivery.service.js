@@ -455,14 +455,30 @@ class GateOutDeliveryService {
       reason: yardReadyReason,
     };
 
-    // ── Phí đảo container (chiều xuất): phải thanh toán đủ trước khi ra cổng ──
-    const shiftingUnpaid = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
-    if (shiftingUnpaid.count > 0) {
-      const text = `Còn ${shiftingUnpaid.count} khoản phí đảo container chưa thanh toán (${shiftingUnpaid.amount.toLocaleString('vi-VN')} đ). Transport Company cần thanh toán đủ trước khi ra cổng.`;
-      checks.shiftingFeeValid = { pass: false, status: 'UNPAID', reason: text };
+    // ── Phí đảo container & Phí hư hỏng container (chiều xuất): phải thanh toán đủ trước khi ra cổng ──
+    const unpaidCharges = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
+    if (unpaidCharges.shiftingCount > 0) {
+      const text = `Còn ${unpaidCharges.shiftingCount} khoản phí đảo container chưa thanh toán (${unpaidCharges.shiftingAmount.toLocaleString('vi-VN')} đ). Transport Company cần thanh toán đủ trước khi ra cổng.`;
+      checks.shiftingFeeValid = { pass: false, status: 'UNPAID', reason: text, amount: unpaidCharges.shiftingAmount, count: unpaidCharges.shiftingCount, codes: unpaidCharges.shiftingCodes };
       failureReasons.push(`[Phí đảo container]: ${text}`);
     } else {
       checks.shiftingFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí đảo container chưa thanh toán.' };
+    }
+
+    if (unpaidCharges.damageCount > 0) {
+      const dmgText = `Còn ${unpaidCharges.damageCount} khoản phí hư hỏng container chưa thanh toán (${unpaidCharges.damageAmount.toLocaleString('vi-VN')} đ). Đã gửi yêu cầu thanh toán về Công ty vận tải; chỉ được xuất cổng sau khi thanh toán đủ.`;
+      checks.damageFeeValid = {
+        pass: false,
+        status: 'UNPAID',
+        reason: dmgText,
+        amount: unpaidCharges.damageAmount,
+        count: unpaidCharges.damageCount,
+        codes: unpaidCharges.damageCodes,
+        reasons: unpaidCharges.damageReasons,
+      };
+      failureReasons.push(`[Phí hư hỏng container]: ${dmgText}`);
+    } else {
+      checks.damageFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí hư hỏng container chưa thanh toán.' };
     }
 
     const eligible = failureReasons.length === 0;
@@ -800,10 +816,16 @@ class GateOutDeliveryService {
     // Hạ container lại đúng vị trí, hủy giao, thông báo
     const targetCont = yardReq.container_id;
 
-    // Phí đảo container chiều xuất phải thanh toán đủ mới cho ra cổng
-    const shiftingUnpaid = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
-    if (shiftingUnpaid.count > 0) {
-      const err = new Error(`Container ${targetCont} còn ${shiftingUnpaid.count} khoản phí đảo container chưa thanh toán (${shiftingUnpaid.amount.toLocaleString('vi-VN')} đ). Chưa cho ra cổng.`);
+    // Phí hư hỏng & phí đảo container chiều xuất phải thanh toán đủ mới cho ra cổng
+    const unpaidCharges = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
+    if (unpaidCharges.damageCount > 0) {
+      const err = new Error(`Container ${targetCont} còn ${unpaidCharges.damageCount} khoản phí hư hỏng container chưa thanh toán (${unpaidCharges.damageAmount.toLocaleString('vi-VN')} đ). Công ty vận tải cần thanh toán xong mới được cho xuất cổng.`);
+      err.statusCode = 409;
+      err.code = 'DAMAGE_FEE_UNPAID';
+      throw err;
+    }
+    if (unpaidCharges.shiftingCount > 0) {
+      const err = new Error(`Container ${targetCont} còn ${unpaidCharges.shiftingCount} khoản phí đảo container chưa thanh toán (${unpaidCharges.shiftingAmount.toLocaleString('vi-VN')} đ). Chưa cho ra cổng.`);
       err.statusCode = 409;
       err.code = 'SHIFTING_FEE_UNPAID';
       throw err;
