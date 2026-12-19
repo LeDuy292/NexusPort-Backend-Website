@@ -19,7 +19,10 @@ const { sequelize } = require('../../config/database');
 
 const FEE_20 = 350000;
 const FEE_40 = 550000;
-const feeFor = (typeText) => (String(typeText || '').toUpperCase().includes('20') ? FEE_20 : FEE_40);
+const feeFor = (typeText) => {
+  const upper = String(typeText || '').trim().toUpperCase();
+  return (upper.startsWith('2') || upper.includes('20')) ? FEE_20 : FEE_40;
+};
 
 const DAMAGE_FEE_BY_SEVERITY = Object.freeze({
   LOW: 500000,
@@ -211,12 +214,16 @@ async function syncCharges() {
     await ensureTable();
     const [tasks, plans] = await Promise.all([
       sequelize.query(
-        `SELECT "TaskCode" AS code, UPPER("ContainerNo") AS no, COALESCE("InternalFee", 0) AS fee, "ContainerType" AS type, "ShiftingReason" AS reason
-           FROM yard_tasks WHERE "IsDeleted" = false AND "OperationType" = 'Relocate' AND "Status" NOT IN ('Cancelled', 'Canceled')`,
+        `SELECT t."TaskCode" AS code, UPPER(t."ContainerNo") AS no, COALESCE(t."InternalFee", 0) AS fee, t."ContainerType" AS type, t."ShiftingReason" AS reason
+           FROM yard_tasks t
+          WHERE t."IsDeleted" = false AND t."OperationType" = 'Relocate' AND t."Status" NOT IN ('Cancelled', 'Canceled')
+            AND NOT EXISTS (SELECT 1 FROM yard_restack_plan_steps rs WHERE rs."YardTaskId" = t."Id")`,
         { type: QueryTypes.SELECT }).catch(() => []),
       sequelize.query(
         `SELECT "PlanCode" AS code, UPPER("TargetContainerNo") AS no, COALESCE("EstimatedFee", 0) AS fee, "TargetContainerType" AS type, "TotalMoves" AS moves
-           FROM yard_restack_plans WHERE "IsDeleted" = false AND "Status" NOT IN ('Cancelled', 'Canceled', 'Draft')`,
+           FROM yard_restack_plans
+          WHERE "IsDeleted" = false AND "Status" NOT IN ('Cancelled', 'Canceled', 'Draft')
+            AND (COALESCE("EstimatedFee", 0) > 0 OR COALESCE("TotalMoves", 0) > 1)`,
         { type: QueryTypes.SELECT }).catch(() => []),
     ]);
     const nos = [...new Set([...tasks, ...plans].map((x) => x.no).filter(Boolean))];
