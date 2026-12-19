@@ -29,7 +29,7 @@ const registeredEquipment = `SELECT c.id AS "containerId",c.container_no AS "con
   ct.code AS "isoType",c.iso_size_type AS "isoSizeType",c.is_reefer AS "isReefer"
   FROM containers c JOIN container_types ct ON ct.id=c.container_type_id`;
 export interface RegisteredEquipment { containerId: string; containerNumber: string; isoType: string; isoSizeType: string | null; isReefer: boolean }
-export interface BusyContainerConflict { containerNumber: string; source: 'eport' | 'booking'; referenceCode: string; status: string; reason: string }
+export interface BusyContainerConflict { containerNumber: string; source: 'eport' | 'booking' | 'yard'; referenceCode: string; status: string; reason: string }
 
 export class ManifestRepository {
   async lookupContainers(numbers: string[]): Promise<RegisteredEquipment[]> {
@@ -119,6 +119,96 @@ export class ManifestRepository {
 
     return conflicts;
   }
+  async findDirectionConflicts(
+    numbers: string[],
+    direction?: string,
+    runner: { query: typeof query } = { query },
+  ): Promise<Map<string, BusyContainerConflict>> {
+    const dir = String(direction || '').trim().toUpperCase();
+    const conflicts = new Map<string, BusyContainerConflict>();
+    if (dir !== 'IMPORT' && dir !== 'EXPORT') return conflicts;
+    const normalized = [...new Set(numbers.map(n => String(n || '').trim().toUpperCase()).filter(Boolean))];
+    if (!normalized.length) return conflicts;
+
+    const safeSet = async (sql: string, params: unknown[]) => {
+      try {
+        const res = await runner.query(sql, params);
+        return new Set(res.rows.map(r => String(r.containerNumber || '').toUpperCase()).filter(Boolean));
+      } catch (err) {
+        if ((err as { code?: string }).code === '42P01') return new Set<string>();
+        throw err;
+      }
+    };
+
+    const inYardPos = await safeSet(
+      `SELECT DISTINCT UPPER(c.container_no) AS "containerNumber"
+       FROM container_positions cp
+       JOIN containers c ON c.id = cp.container_id
+       WHERE cp.is_current = true AND UPPER(c.container_no) = ANY($1::text[])`,
+      [normalized],
+    );
+    const inYardPyr = await safeSet(
+      `SELECT DISTINCT UPPER(container_no) AS "containerNumber"
+       FROM persistent_yard_reservations
+       WHERE UPPER(container_no) = ANY($1::text[])
+         AND LOWER(COALESCE(status, '')) IN ('in_yard', 'occupied')`,
+      [normalized],
+    );
+    const inYard = new Set([...inYardPos, ...inYardPyr]);
+
+    if (dir === 'IMPORT') {
+      for (const no of normalized) {
+        if (!inYard.has(no)) {
+          conflicts.set(no, {
+            containerNumber: no,
+            source: 'yard',
+            referenceCode: 'NOT_IN_YARD',
+            status: 'NOT_IN_YARD',
+            reason: `${no}: container chưa nằm trong bãi. Vận đơn chiều nhập chỉ được chọn container đã nằm trong bãi.`,
+          });
+        }
+      }
+      return conflicts;
+    }
+
+    // dir === 'EXPORT': chỉ lấy container CHƯA nằm trong bãi và CHƯA giữ vị trí
+    const reservedYsr = await safeSet(
+      `SELECT DISTINCT UPPER(c.container_no) AS "containerNumber"
+       FROM yard_slot_reservations r
+       JOIN containers c ON c.id = r.container_id
+       WHERE r.reserved_to IS NULL AND UPPER(c.container_no) = ANY($1::text[])`,
+      [normalized],
+    );
+    const reservedPyr = await safeSet(
+      `SELECT DISTINCT UPPER(container_no) AS "containerNumber"
+       FROM persistent_yard_reservations
+       WHERE UPPER(container_no) = ANY($1::text[])
+         AND LOWER(COALESCE(status, '')) = 'reserved'`,
+      [normalized],
+    );
+    const reserved = new Set([...reservedYsr, ...reservedPyr]);
+
+    for (const no of normalized) {
+      if (inYard.has(no)) {
+        conflicts.set(no, {
+          containerNumber: no,
+          source: 'yard',
+          referenceCode: 'IN_YARD',
+          status: 'IN_YARD',
+          reason: `${no}: container đang nằm trong bãi. Vận đơn chiều xuất chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
+        });
+      } else if (reserved.has(no)) {
+        conflicts.set(no, {
+          containerNumber: no,
+          source: 'yard',
+          referenceCode: 'RESERVED',
+          status: 'RESERVED',
+          reason: `${no}: container đã được giữ vị trí bãi. Vận đơn chiều xuất chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
+        });
+      }
+    }
+    return conflicts;
+  }
   async usedBillNumbers(owner: string, numbers: string[], excludeManifestId?: string): Promise<string[]> {
     if (excludeManifestId) return (await query('SELECT bl_number FROM shipping_manifest_bills WHERE owner_id=$1 AND bl_number=ANY($2::text[]) AND manifest_id<>$3', [owner, numbers, excludeManifestId])).rows.map(r => r.bl_number);
     return (await query('SELECT bl_number FROM shipping_manifest_bills WHERE owner_id=$1 AND bl_number=ANY($2::text[])', [owner, numbers])).rows.map(r => r.bl_number);
@@ -126,16 +216,33 @@ export class ManifestRepository {
   async lookupContainer(number: string): Promise<RegisteredEquipment | null> {
     return (await query(`${registeredEquipment} WHERE c.container_no=$1 AND NOT c.identity_quarantined`, [number])).rows[0] ?? null;
   }
-  async searchAvailableContainers(queryText = '', limit = 20): Promise<RegisteredEquipment[]> {
+  async searchAvailableContainers(queryText = '', limit = 20, direction?: string): Promise<RegisteredEquipment[]> {
     const clean = String(queryText || '').trim().toUpperCase().replace(/[\s-]+/g, '');
+    const dir = String(direction || '').trim().toUpperCase();
     const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
     const contains = clean ? `%${clean}%` : '%';
     const prefix = clean ? `${clean}%` : '%';
+
+    const inYardExpr = `(
+      EXISTS (SELECT 1 FROM container_positions cp WHERE cp.container_id = c.id AND cp.is_current = true)
+      OR EXISTS (SELECT 1 FROM persistent_yard_reservations pyr WHERE UPPER(pyr.container_no) = UPPER(c.container_no) AND LOWER(COALESCE(pyr.status, '')) IN ('in_yard', 'occupied'))
+    )`;
+    const reservedExpr = `(
+      EXISTS (SELECT 1 FROM yard_slot_reservations r WHERE r.container_id = c.id AND r.reserved_to IS NULL)
+      OR EXISTS (SELECT 1 FROM persistent_yard_reservations pyr WHERE UPPER(pyr.container_no) = UPPER(c.container_no) AND LOWER(COALESCE(pyr.status, '')) = 'reserved')
+    )`;
+    const directionClause = dir === 'IMPORT'
+      ? `AND ${inYardExpr}`
+      : dir === 'EXPORT'
+        ? `AND NOT ${inYardExpr} AND NOT ${reservedExpr}`
+        : '';
+
     try {
       return (await query(
         `${registeredEquipment}
          WHERE NOT c.identity_quarantined
            AND ($1 = '' OR UPPER(c.container_no) LIKE $2)
+           ${directionClause}
            AND NOT EXISTS (
              SELECT 1 FROM eport_service_drafts d2
              JOIN eport_service_order_states o2 ON o2.draft_id = d2.id
@@ -207,6 +314,8 @@ export class ManifestRepository {
       if (missing.length) throw new ValidationError(`Container không tồn tại trong hệ thống: ${missing.join(', ')}. Vui lòng khai báo container trước.`);
       const busy = await this.findBusyContainers(numbers, client);
       if (busy.size) throw new ConflictError([...busy.values()].map(item => item.reason).join('\n'));
+      const dirConflicts = await this.findDirectionConflicts(numbers, input.direction, client);
+      if (dirConflicts.size) throw new ConflictError([...dirConflicts.values()].map(item => item.reason).join('\n'));
       input = { ...input, bills: input.bills.map(b => ({ ...b, containers: b.containers.map(c => ({ ...c, ...byNumber.get(c.containerNumber)! })) })) };
       const existing = await client.query('SELECT * FROM shipping_manifests WHERE owner_id=$1 AND request_key=$2 FOR UPDATE', [owner, input.requestKey]);
       const row = existing.rows[0] as { id: string; payload: ReturnType<typeof buildManifest>; revision: number; created_at: Date } | undefined;

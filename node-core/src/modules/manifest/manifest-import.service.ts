@@ -54,7 +54,7 @@ function checkArchive(buffer: Buffer) {
 export class ManifestImportService {
   constructor(
     private readonly repository: Pick<ManifestRepository, 'lookupContainers' | 'usedBillNumbers'> &
-      Partial<Pick<ManifestRepository, 'findBusyContainers'>> = new ManifestRepository(),
+      Partial<Pick<ManifestRepository, 'findBusyContainers' | 'findDirectionConflicts'>> = new ManifestRepository(),
   ) {}
 
   buildTemplate(): Buffer {
@@ -134,10 +134,14 @@ export class ManifestImportService {
     const busyContainers = this.repository.findBusyContainers
       ? await this.repository.findBusyContainers([...containers.keys()])
       : new Map();
+    const dirConflicts = this.repository.findDirectionConflicts
+      ? await this.repository.findDirectionConflicts([...containers.keys()], rows[0]?.direction)
+      : new Map();
     const usedBills = new Set(await this.repository.usedBillNumbers(owner, [...bills.keys()]));
     rows.forEach(row => {
       if (!byNumber.has(row.containerNumber)) add(row.row, 'Số container', `Container ${row.containerNumber} không tồn tại trong hệ thống. Vui lòng khai báo container trước.`);
       else if (busyContainers.has(row.containerNumber)) add(row.row, 'Số container', busyContainers.get(row.containerNumber)!.reason);
+      else if (dirConflicts.has(row.containerNumber)) add(row.row, 'Số container', dirConflicts.get(row.containerNumber)!.reason);
       if (usedBills.has(row.blNumber)) add(row.row, 'Số vận đơn (B/L)', `Vận đơn ${row.blNumber} đã được sử dụng trong bản khai khác.`);
     });
     if (totalErrors) return invalid();
