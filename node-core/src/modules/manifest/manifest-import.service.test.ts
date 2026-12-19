@@ -11,9 +11,13 @@ const file = (rows: unknown[][], headers: unknown[] = [...MANIFEST_IMPORT_HEADER
   const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', compression: true }) as Buffer;
   return { originalname: 'Manifest.xlsx', buffer, size: buffer.length } as Express.Multer.File;
 };
-const repository = { lookupContainers: jest.fn(), usedBillNumbers: jest.fn() };
+const repository = { lookupContainers: jest.fn(), usedBillNumbers: jest.fn(), findBusyContainers: jest.fn() };
 const service = new ManifestImportService(repository);
-beforeEach(() => { repository.lookupContainers.mockResolvedValue(equipment); repository.usedBillNumbers.mockResolvedValue([]); });
+beforeEach(() => {
+  repository.lookupContainers.mockResolvedValue(equipment);
+  repository.usedBillNumbers.mockResolvedValue([]);
+  repository.findBusyContainers.mockResolvedValue(new Map());
+});
 
 describe('Single-sheet Manifest Excel import preview', () => {
   it('groups non-contiguous rows into bills, derives registered ISO/reefer identity and leaves persistence to the existing save flow', async () => {
@@ -106,6 +110,22 @@ describe('Single-sheet Manifest Excel import preview', () => {
     expect(result.errors).toHaveLength(200);
     await expect(service.preview(file(Array.from({length:5001}, () => row())), 'owner')).rejects.toThrow('5.000 container');
     expect(repository.lookupContainers).not.toHaveBeenCalled();
+  });
+  it('reports busy containers that already have an unfinished service order or booking', async () => {
+    repository.findBusyContainers.mockResolvedValue(new Map([
+      [cold, {
+        containerNumber: cold,
+        source: 'eport',
+        referenceCode: 'DV-TEST001',
+        status: 'PENDING_APPROVAL',
+        reason: `${cold}: container đang có lệnh dịch vụ DV-TEST001 chưa hoàn tất.`,
+      }],
+    ]));
+    const result = await service.preview(file([row(cold)]), 'owner');
+    expect(result.valid).toBe(false);
+    expect(result.errors).toEqual([
+      expect.objectContaining({ row: 2, column: 'Số container', message: expect.stringContaining('DV-TEST001') }),
+    ]);
   });
   it('produces a blank one-sheet template with exactly the demonstrated headers', () => {
     const wb = XLSX.read(service.buildTemplate(), {type:'buffer'});

@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import jwt, { JwtPayload } from 'jsonwebtoken';
 import { z } from 'zod';
 import { query } from '../../infrastructure/database/db';
-import { ForbiddenError, UnauthorizedError, ValidationError } from '../../shared/errors/app-error';
+import { ConflictError, ForbiddenError, UnauthorizedError, ValidationError } from '../../shared/errors/app-error';
 import { sendCreated, sendSuccess } from '../../shared/utils/response';
 import { manifestSchema } from './manifest.schema';
 import { ManifestRepository } from './manifest.repository';
@@ -103,13 +103,27 @@ export function createManifestRouter(repository = new ManifestRepository()): Rou
       sendSuccess(res, await importer.preview(req.file, req.manifestOwner!));
     } catch (e) { next(e); }
   });
+  router.get('/available-containers', async (req: ManifestRequest, res, next) => {
+    try {
+      requireShippingLine(req);
+      const q = String(req.query.q || '');
+      const limit = Number(req.query.limit) || 20;
+      sendSuccess(res, await repository.searchAvailableContainers(q, limit));
+    } catch (e) { next(e); }
+  });
   router.get('/container-lookup', async (req: ManifestRequest, res, next) => {
     try {
       requireShippingLine(req);
       const number = normalizeContainerNumber(String(req.query.containerNumber || ''));
       if (!/^[A-Z]{3}[UJZ]\d{7}$/.test(number)) throw new ValidationError('Nhập đầy đủ số container gồm 11 ký tự.');
       if (!isValidIso6346(number)) throw new ValidationError('Số container sai chữ số kiểm tra ISO 6346. Vui lòng kiểm tra lại số container.');
-      sendSuccess(res, await repository.lookupContainer(number));
+      const identity = await repository.lookupContainer(number);
+      if (identity) {
+        const busy = await repository.findBusyContainers([number]);
+        const conflict = busy.get(number);
+        if (conflict) throw new ConflictError(conflict.reason);
+      }
+      sendSuccess(res, identity);
     } catch (e) { next(e); }
   });
   router.get('/bill-check', async (req: ManifestRequest, res, next) => {

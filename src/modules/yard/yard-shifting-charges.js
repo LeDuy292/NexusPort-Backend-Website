@@ -91,6 +91,19 @@ async function exportBookingsFor(containerNos) {
   return new Map(rows.map((r) => [r.no, r]));
 }
 
+/** Container thuộc booking nhập (lấy hàng ra cổng) đang hiệu lực -> { bookingId, bookingCode, carrierId } */
+async function importBookingsFor(containerNos) {
+  if (!containerNos.length) return new Map();
+  const rows = await sequelize.query(
+    `SELECT DISTINCT ON (UPPER(c.container_no)) UPPER(c.container_no) AS no, b.id AS "bookingId", b.booking_code AS "bookingCode", b.carrier_id AS "carrierId"
+       FROM bookings b JOIN booking_containers bc ON bc.booking_id = b.id JOIN containers c ON c.id = bc.container_id
+      WHERE b.booking_type::text = 'pickup' AND b.status::text NOT IN ('canceled', 'rejected', 'expired') AND UPPER(c.container_no) IN (:nos)
+      ORDER BY UPPER(c.container_no), b.created_at DESC`,
+    { replacements: { nos: containerNos }, type: QueryTypes.SELECT },
+  );
+  return new Map(rows.map((r) => [r.no, r]));
+}
+
 async function notifyCarrier(charge, carrierId) {
   if (!carrierId) return;
   try {
@@ -115,12 +128,14 @@ async function notifyCarrier(charge, carrierId) {
     await sequelize.query(
       `INSERT INTO cargo_notifications (recipient_company_id, company_tax_code, recipient_role, event_type, direction, priority, title, message, data,
                                         action_type, action_label, action_url, document_type, document_id, dedup_key, created_at)
-       VALUES (:company, :tax, 'shipper', :eventType, 'export', 'urgent', :title, :message, CAST(:data AS jsonb),
+       VALUES (:company, :tax, :role, :eventType, :direction, 'urgent', :title, :message, CAST(:data AS jsonb),
                'pay_fee', :actionLabel, :actionUrl, :docType, :docId, :dedup, now())
        ON CONFLICT DO NOTHING`,
       {
         replacements: {
           company: carrierId, tax: carrier?.tax_code || null,
+          role: isDmg ? 'consignee' : 'shipper',
+          direction: isDmg ? 'import' : 'export',
           eventType: isDmg ? 'YardDamageFee' : 'YardShiftingFee',
           actionLabel: isDmg ? 'Thanh toán phí hư hỏng' : 'Xem đơn dịch vụ',
           docType: isDmg ? 'yard_damage_charge' : 'yard_shifting_charge',
@@ -147,7 +162,7 @@ async function insertCharge({ sourceKey, containerNo, booking, moves, amount, re
   return row || null;
 }
 
-/** Tạo phí hư hỏng container chiều xuất (booking_type = dropoff) từ báo cáo sự cố hư hỏng. */
+/** Tạo phí hư hỏng container chiều nhập (booking_type = pickup) từ báo cáo sự cố hư hỏng. */
 async function createDamageChargeForIncident(incident) {
   if (!incident) return null;
   const containerNo = String(incident.container_no || incident.containerNo || '').trim().toUpperCase();
@@ -157,9 +172,9 @@ async function createDamageChargeForIncident(incident) {
   if (kind !== 'CONTAINER_DAMAGE' && !/hư hỏng container/i.test(incidentType)) return null;
 
   await ensureTable();
-  const bookings = await exportBookingsFor([containerNo]);
+  const bookings = await importBookingsFor([containerNo]);
   const booking = bookings.get(containerNo);
-  if (!booking) return null; // Chỉ tính & chặn xuất cổng cho chiều xuất (dropoff)
+  if (!booking) return null; // Chỉ tính & chặn xuất cổng cho chiều nhập (pickup)
 
   const severity = String(incident.severity || 'MEDIUM').toUpperCase();
   const amount = damageFeeFor(severity);
@@ -221,7 +236,7 @@ async function syncCharges() {
       if (await insertCharge({ sourceKey: `PLAN:${p.code}`, containerNo: p.no, booking: b, moves, amount, reason: `Kế hoạch đảo container ${p.code} (${moves} lượt đảo)` })) created += 1;
     }
 
-    // Quét thêm các báo cáo hư hỏng container (chiều xuất) chưa có khoản phí hư hỏng
+    // Quét thêm các báo cáo hư hỏng container (chiều nhập) chưa có khoản phí hư hỏng
     const dmgReports = await sequelize.query(
       `SELECT id, code, incident_type, severity, UPPER(container_no) AS container_no, details
          FROM yard_incident_reports
