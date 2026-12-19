@@ -52,7 +52,10 @@ function checkArchive(buffer: Buffer) {
 }
 
 export class ManifestImportService {
-  constructor(private readonly repository: Pick<ManifestRepository, 'lookupContainers' | 'usedBillNumbers'> = new ManifestRepository()) {}
+  constructor(
+    private readonly repository: Pick<ManifestRepository, 'lookupContainers' | 'usedBillNumbers'> &
+      Partial<Pick<ManifestRepository, 'findBusyContainers'>> = new ManifestRepository(),
+  ) {}
 
   buildTemplate(): Buffer {
     const wb = XLSX.utils.book_new();
@@ -128,9 +131,13 @@ export class ManifestImportService {
     if (totalErrors) return invalid();
     const equipment = await this.repository.lookupContainers([...containers.keys()]);
     const byNumber = new Map(equipment.map(c => [c.containerNumber, c]));
+    const busyContainers = this.repository.findBusyContainers
+      ? await this.repository.findBusyContainers([...containers.keys()])
+      : new Map();
     const usedBills = new Set(await this.repository.usedBillNumbers(owner, [...bills.keys()]));
     rows.forEach(row => {
       if (!byNumber.has(row.containerNumber)) add(row.row, 'Số container', `Container ${row.containerNumber} không tồn tại trong hệ thống. Vui lòng khai báo container trước.`);
+      else if (busyContainers.has(row.containerNumber)) add(row.row, 'Số container', busyContainers.get(row.containerNumber)!.reason);
       if (usedBills.has(row.blNumber)) add(row.row, 'Số vận đơn (B/L)', `Vận đơn ${row.blNumber} đã được sử dụng trong bản khai khác.`);
     });
     if (totalErrors) return invalid();

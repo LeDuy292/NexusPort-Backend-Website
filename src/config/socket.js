@@ -411,6 +411,18 @@ function kickUserSockets(userId, reason = 'DUPLICATE_LOGIN', message = 'Phát hi
   }, 600);
 }
 
+/**
+ * Phát sự kiện realtime khi hồ sơ chứng từ hàng nhập (Import Document / Pre-alert / D/O) thay đổi
+ * để cả Hãng tàu và Công ty vận tải tự động cập nhật không cần F5.
+ */
+function emitImportDocumentUpdated(payload = {}) {
+  if (!io) return;
+  io.emit('import_document:updated', {
+    ...payload,
+    timestamp: new Date().toISOString(),
+  });
+}
+
 module.exports = {
   initSocket,
   getIO,
@@ -423,6 +435,7 @@ module.exports = {
   emitContainerReadyForGateOut,
   emitContainerGatedOut,
   emitYardFlowStepUpdated,
+  emitImportDocumentUpdated,
   hasActiveSockets,
   kickUserSockets,
 };
