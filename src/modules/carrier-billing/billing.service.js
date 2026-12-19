@@ -25,7 +25,9 @@ async function overview(cid, page = 1) {
       LEFT JOIN carrier_dwell_payments p ON p.gate_in_id=d.gate_in_id
       LEFT JOIN vehicle_dwell_reviews r ON r.gate_in_id=d.gate_in_id AND r.revision=d.revision
       WHERE b.carrier_id=:cid AND d.calculated_fee_vnd>0 ORDER BY d.exited_at DESC,d.gate_in_id LIMIT 21 OFFSET :offset`, rep),
-    read(`SELECT id,code,container_no AS plate,amount,status,created_at AS "exitedAt",reason FROM yard_shifting_charges
+    read(`SELECT id,code,container_no AS plate,amount,status,created_at AS "exitedAt",reason,
+      CASE WHEN source_key LIKE 'DAMAGE:%' OR code LIKE 'HH-%' THEN 'damage' ELSE 'shifting' END AS "chargeKind"
+      FROM yard_shifting_charges
       WHERE carrier_id=:cid ORDER BY created_at DESC,id LIMIT 21 OFFSET :offset`,rep),
     read(`SELECT COALESCE(sum(COALESCE(d.adjusted_fee_vnd,d.calculated_fee_vnd)) FILTER(WHERE d.revision>0 AND COALESCE(d.adjusted_fee_vnd,d.calculated_fee_vnd)>0 AND p.status IS DISTINCT FROM 'PAID'),0) AS "dwellUnpaid"
       FROM vehicle_dwell_visits d JOIN bookings b ON b.id=d.booking_id LEFT JOIN carrier_dwell_payments p ON p.gate_in_id=d.gate_in_id WHERE b.carrier_id=:cid`,rep),
@@ -107,7 +109,8 @@ async function receipt(user,kind,id) {
     FROM vehicle_dwell_visits d JOIN bookings b ON b.id=d.booking_id LEFT JOIN carrier_dwell_payments p ON p.gate_in_id=d.gate_in_id
     LEFT JOIN vehicle_dwell_reviews r ON r.gate_in_id=d.gate_in_id AND r.revision=d.revision
     WHERE d.gate_in_id=:id AND b.carrier_id=:cid AND d.calculated_fee_vnd>0`,rep);
-  if(kind==='shifting')rows=await read(`SELECT id,code,booking_code AS "bookingCode",container_no AS plate,'Phí đảo container' AS title,
+  if(kind==='shifting')rows=await read(`SELECT id,code,booking_code AS "bookingCode",container_no AS plate,
+    CASE WHEN source_key LIKE 'DAMAGE:%' OR code LIKE 'HH-%' THEN 'Phí hư hỏng container' ELSE 'Phí đảo container' END AS title,
     amount,amount AS "originalAmount",status,reason,created_at AS "createdAt",paid_at AS "paidAt",payment_ref AS reference
     FROM yard_shifting_charges WHERE id=:id AND carrier_id=:cid`,rep);
   if(!rows?.[0])throw fail('Không tìm thấy phiếu thanh toán.',404);

@@ -21,6 +21,23 @@ const FEE_20 = 350000;
 const FEE_40 = 550000;
 const feeFor = (typeText) => (String(typeText || '').toUpperCase().includes('20') ? FEE_20 : FEE_40);
 
+const DAMAGE_FEE_BY_SEVERITY = Object.freeze({
+  LOW: 500000,
+  MEDIUM: 1500000,
+  HIGH: 3000000,
+  CRITICAL: 5000000,
+});
+const DAMAGE_SEVERITY_VI = Object.freeze({
+  LOW: 'Nhẹ',
+  MEDIUM: 'Trung bình',
+  HIGH: 'Nặng',
+  CRITICAL: 'Nghiêm trọng',
+});
+const damageFeeFor = (severity) =>
+  DAMAGE_FEE_BY_SEVERITY[String(severity || 'MEDIUM').toUpperCase()] || DAMAGE_FEE_BY_SEVERITY.MEDIUM;
+const isDamageCharge = (row) =>
+  String(row?.source_key || '').startsWith('DAMAGE:') || String(row?.code || '').startsWith('HH-');
+
 let tableReady = null;
 function ensureTable() {
   if (!tableReady) {
@@ -55,7 +72,8 @@ function ensureTable() {
 
 const fail = (message, statusCode = 422) => Object.assign(new Error(message), { statusCode });
 const view = (r) => ({
-  id: r.id, code: r.code, containerNo: r.container_no, bookingCode: r.booking_code, moves: Number(r.moves), amount: Number(r.amount),
+  id: r.id, code: r.code, chargeKind: isDamageCharge(r) ? 'damage' : 'shifting',
+  containerNo: r.container_no, bookingCode: r.booking_code, moves: Number(r.moves), amount: Number(r.amount),
   reason: r.reason, status: r.status, createdAt: r.created_at, paidAt: r.paid_at, paymentRef: r.payment_ref,
   checkoutUrl: r.status === 'UNPAID' ? r.checkout_url : null, qrCode: r.status === 'UNPAID' ? r.qr_code : null, companyName: r.company_name || null,
 });
@@ -76,28 +94,39 @@ async function exportBookingsFor(containerNos) {
 async function notifyCarrier(charge, carrierId) {
   if (!carrierId) return;
   try {
+    const isDmg = isDamageCharge(charge);
     const [carrier] = await sequelize.query('SELECT id, tax_code FROM carriers WHERE id = :id LIMIT 1', { replacements: { id: carrierId }, type: QueryTypes.SELECT });
-    // Phí được báo vào ĐƠN DỊCH VỤ chứa container này (tab Thanh toán), không có trang riêng
+    // Phí được báo vào ĐƠN DỊCH VỤ chứa container này (tab Thanh toán) và trang Hóa đơn công ty vận tải
     const [order] = await sequelize.query(
       `SELECT d.id FROM eport_service_drafts d JOIN eport_service_order_states os ON os.draft_id = d.id
         WHERE d.carrier_id = :carrier AND os.status NOT IN ('CANCELLED', 'REJECTED')
           AND d.content->'lines' @> jsonb_build_array(jsonb_build_object('declaration', jsonb_build_object('containerNumber', CAST(:no AS text))))
         ORDER BY d.created_at DESC LIMIT 1`,
       { replacements: { carrier: carrierId, no: charge.container_no }, type: QueryTypes.SELECT }).catch(() => []);
-    const actionUrl = order?.id ? `/services?orderId=${order.id}&tab=payments` : '/services';
+    const actionUrl = isDmg
+      ? '/carrier-billing?tab=extra'
+      : (order?.id ? `/services?orderId=${order.id}&tab=payments` : '/services');
+    const title = isDmg
+      ? `Phí hư hỏng container ${charge.container_no}: ${Number(charge.amount).toLocaleString('vi-VN')} đ`
+      : `Phí đảo container ${charge.container_no}: ${Number(charge.amount).toLocaleString('vi-VN')} đ`;
+    const message = isDmg
+      ? `Container ${charge.container_no} (booking ${charge.booking_code || '—'}) có báo cáo hư hỏng: ${charge.reason || 'Hư hỏng vỏ container'}. Vui lòng thanh toán phí hư hỏng tại mục Hóa đơn / Phí phát sinh; container chỉ được xuất cổng sau khi thanh toán đủ.`
+      : `Bãi đã đảo container ${charge.container_no} (booking ${charge.booking_code || '—'}). Phí được báo trong đơn dịch vụ của bạn (tab Thanh toán); container chỉ được ra cổng sau khi thanh toán đủ.`;
     await sequelize.query(
       `INSERT INTO cargo_notifications (recipient_company_id, company_tax_code, recipient_role, event_type, direction, priority, title, message, data,
                                         action_type, action_label, action_url, document_type, document_id, dedup_key, created_at)
-       VALUES (:company, :tax, 'shipper', 'YardShiftingFee', 'export', 'urgent', :title, :message, CAST(:data AS jsonb),
-               'pay_fee', 'Xem đơn dịch vụ', :actionUrl, 'yard_shifting_charge', :docId, :dedup, now())
+       VALUES (:company, :tax, 'shipper', :eventType, 'export', 'urgent', :title, :message, CAST(:data AS jsonb),
+               'pay_fee', :actionLabel, :actionUrl, :docType, :docId, :dedup, now())
        ON CONFLICT DO NOTHING`,
       {
         replacements: {
           company: carrierId, tax: carrier?.tax_code || null,
-          title: `Phí đảo container ${charge.container_no}: ${Number(charge.amount).toLocaleString('vi-VN')} đ`,
-          message: `Bãi đã đảo container ${charge.container_no} (booking ${charge.booking_code || '—'}). Phí được báo trong đơn dịch vụ của bạn (tab Thanh toán); container chỉ được ra cổng sau khi thanh toán đủ.`,
-          data: JSON.stringify({ chargeId: charge.id, code: charge.code, amount: Number(charge.amount) }),
-          docId: charge.id, dedup: `shift:${charge.id}`, actionUrl,
+          eventType: isDmg ? 'YardDamageFee' : 'YardShiftingFee',
+          actionLabel: isDmg ? 'Thanh toán phí hư hỏng' : 'Xem đơn dịch vụ',
+          docType: isDmg ? 'yard_damage_charge' : 'yard_shifting_charge',
+          title, message,
+          data: JSON.stringify({ chargeId: charge.id, code: charge.code, amount: Number(charge.amount), chargeKind: isDmg ? 'damage' : 'shifting' }),
+          docId: charge.id, dedup: `${isDmg ? 'dmg' : 'shift'}:${charge.id}`, actionUrl,
         },
       },
     );
@@ -106,8 +135,8 @@ async function notifyCarrier(charge, carrierId) {
   }
 }
 
-async function insertCharge({ sourceKey, containerNo, booking, moves, amount, reason }) {
-  const code = `PD-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+async function insertCharge({ sourceKey, containerNo, booking, moves, amount, reason, prefix = 'PD' }) {
+  const code = `${prefix}-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
   const [row] = await sequelize.query(
     `INSERT INTO yard_shifting_charges (code, source_key, container_no, booking_id, booking_code, carrier_id, moves, amount, reason)
      VALUES (:code, :src, :no, :bid, :bcode, :cid, :moves, :amount, :reason)
@@ -116,6 +145,46 @@ async function insertCharge({ sourceKey, containerNo, booking, moves, amount, re
   );
   if (row) await notifyCarrier(row, booking.carrierId);
   return row || null;
+}
+
+/** Tạo phí hư hỏng container chiều xuất (booking_type = dropoff) từ báo cáo sự cố hư hỏng. */
+async function createDamageChargeForIncident(incident) {
+  if (!incident) return null;
+  const containerNo = String(incident.container_no || incident.containerNo || '').trim().toUpperCase();
+  if (!containerNo) return null;
+  const kind = incident.details?.kind;
+  const incidentType = String(incident.incident_type || incident.type || '');
+  if (kind !== 'CONTAINER_DAMAGE' && !/hư hỏng container/i.test(incidentType)) return null;
+
+  await ensureTable();
+  const bookings = await exportBookingsFor([containerNo]);
+  const booking = bookings.get(containerNo);
+  if (!booking) return null; // Chỉ tính & chặn xuất cổng cho chiều xuất (dropoff)
+
+  const severity = String(incident.severity || 'MEDIUM').toUpperCase();
+  const amount = damageFeeFor(severity);
+  const damageType = incident.details?.damageType || incidentType.replace(/^Hư hỏng container:\s*/i, '') || 'Hư hỏng vỏ container';
+  const sevVi = DAMAGE_SEVERITY_VI[severity] || severity;
+  const codeRef = incident.code || incident.id;
+  const sourceKey = `DAMAGE:${codeRef}`;
+  const reason = `Phí hư hỏng container (${damageType} · Mức ${sevVi} · ${codeRef})`;
+
+  const created = await insertCharge({
+    sourceKey,
+    containerNo,
+    booking,
+    moves: 1,
+    amount,
+    reason,
+    prefix: 'HH',
+  });
+  if (created) return view(created);
+
+  const [existing] = await sequelize.query(
+    `SELECT * FROM yard_shifting_charges WHERE source_key = :src LIMIT 1`,
+    { replacements: { src: sourceKey }, type: QueryTypes.SELECT },
+  );
+  return existing ? view(existing) : null;
 }
 
 let running = false;
@@ -150,6 +219,19 @@ async function syncCharges() {
       const moves = Math.max(1, Number(p.moves) || 1);
       const amount = Number(p.fee) > 0 ? Number(p.fee) : feeFor(p.type) * moves;
       if (await insertCharge({ sourceKey: `PLAN:${p.code}`, containerNo: p.no, booking: b, moves, amount, reason: `Kế hoạch đảo container ${p.code} (${moves} lượt đảo)` })) created += 1;
+    }
+
+    // Quét thêm các báo cáo hư hỏng container (chiều xuất) chưa có khoản phí hư hỏng
+    const dmgReports = await sequelize.query(
+      `SELECT id, code, incident_type, severity, UPPER(container_no) AS container_no, details
+         FROM yard_incident_reports
+        WHERE container_no IS NOT NULL AND TRIM(container_no) <> ''
+          AND (details->>'kind' = 'CONTAINER_DAMAGE' OR incident_type ILIKE '%hư hỏng container%')`,
+      { type: QueryTypes.SELECT },
+    ).catch(() => []);
+    for (const r of dmgReports) {
+      const charge = await createDamageChargeForIncident(r);
+      if (charge) created += 1;
     }
     return { created };
   } finally {
@@ -261,12 +343,13 @@ async function createPayment(user, id, returnUrls = {}) {
   const c = { ...payosConfig(), ...returnUrls };
   const orderCode = Number(`${Date.now()}`.slice(-9)) * 10 + Math.floor(Math.random() * 10);
   const amount = transferAmount(row.amount);
-  const description = `PHI DAO ${String(row.container_no).slice(-7)}`.slice(0, 25);
+  const isDmg = isDamageCharge(row);
+  const description = `${isDmg ? 'PHI HU HONG' : 'PHI DAO'} ${String(row.container_no).slice(-7)}`.slice(0, 25);
   const signature = crypto.createHmac('sha256', c.checksum)
     .update(`amount=${amount}&cancelUrl=${c.cancelUrl}&description=${description}&orderCode=${orderCode}&returnUrl=${c.returnUrl}`).digest('hex');
   const data = await payosCall('POST', '/v2/payment-requests', {
     orderCode, amount, description, returnUrl: c.returnUrl, cancelUrl: c.cancelUrl, signature,
-    items: [{ name: `Phí đảo container ${row.container_no}`, quantity: 1, price: amount }],
+    items: [{ name: `${isDmg ? 'Phí hư hỏng container' : 'Phí đảo container'} ${row.container_no}`, quantity: 1, price: amount }],
   });
   await sequelize.query(
     `UPDATE yard_shifting_charges SET order_code = :oc, payment_link_id = :pl, checkout_url = :url, qr_code = :qr, gateway_status = :gs WHERE id = :id`,
@@ -281,16 +364,33 @@ async function syncPayment(user, id) {
   return view(await loadCharge(id));
 }
 
-/** Số khoản phí chưa thanh toán của một container (dùng chặn ra cổng). */
+/** Số khoản phí chưa thanh toán của một container (phí đảo + phí hư hỏng chiều xuất — dùng chặn ra cổng). */
 async function unpaidForContainer(containerNo) {
   try {
     await ensureTable();
     const rows = await sequelize.query(
-      `SELECT code, amount FROM yard_shifting_charges WHERE container_no = :no AND status = 'UNPAID'`,
-      { replacements: { no: String(containerNo || '').toUpperCase() }, type: QueryTypes.SELECT });
-    return { count: rows.length, amount: rows.reduce((s, r) => s + Number(r.amount), 0), codes: rows.map((r) => r.code) };
+      `SELECT code, source_key, amount, reason FROM yard_shifting_charges WHERE UPPER(container_no) = :no AND status = 'UNPAID'`,
+      { replacements: { no: String(containerNo || '').trim().toUpperCase() }, type: QueryTypes.SELECT });
+    const damageRows = rows.filter(isDamageCharge);
+    const shiftingRows = rows.filter((r) => !isDamageCharge(r));
+    return {
+      count: rows.length,
+      amount: rows.reduce((s, r) => s + Number(r.amount), 0),
+      codes: rows.map((r) => r.code),
+      damageCount: damageRows.length,
+      damageAmount: damageRows.reduce((s, r) => s + Number(r.amount), 0),
+      damageCodes: damageRows.map((r) => r.code),
+      damageReasons: damageRows.map((r) => r.reason).filter(Boolean),
+      shiftingCount: shiftingRows.length,
+      shiftingAmount: shiftingRows.reduce((s, r) => s + Number(r.amount), 0),
+      shiftingCodes: shiftingRows.map((r) => r.code),
+    };
   } catch {
-    return { count: 0, amount: 0, codes: [] };
+    return {
+      count: 0, amount: 0, codes: [],
+      damageCount: 0, damageAmount: 0, damageCodes: [], damageReasons: [],
+      shiftingCount: 0, shiftingAmount: 0, shiftingCodes: [],
+    };
   }
 }
 
@@ -303,4 +403,8 @@ function startScheduler(intervalMs = 20000) {
   return timer;
 }
 
-module.exports = { ensureTable, syncCharges, listCharges, createPayment, syncPayment, unpaidForContainer, startScheduler, feeFor, payosConfig, payosReady, payosCall };
+module.exports = {
+  ensureTable, syncCharges, listCharges, createPayment, syncPayment, unpaidForContainer,
+  startScheduler, feeFor, damageFeeFor, isDamageCharge, createDamageChargeForIncident,
+  payosConfig, payosReady, payosCall,
+};
