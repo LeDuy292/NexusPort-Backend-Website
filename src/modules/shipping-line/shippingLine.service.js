@@ -1824,20 +1824,28 @@ class ShippingLineService {
   // ═══════════════════════════════════════════════════════════════════════════
   // 6. PORT GATE OUT INTEGRATION (TÍCH HỢP CỔNG CẢNG)
   // ═══════════════════════════════════════════════════════════════════════════
-  async verifyEdoForGateOut(containerNumber) {
+  async verifyEdoForGateOut(containerNumber, { transaction, bookingId } = {}) {
     const cleanNo = (containerNumber || '').toUpperCase().trim();
+    const stays = await repo.sequelize.query(`SELECT DISTINCT v.bl_booking_no AS bl FROM container_visits v
+      JOIN containers c ON c.id=v.container_id WHERE upper(trim(c.container_no))=:container
+      AND v.visit_status='active' AND NULLIF(trim(v.bl_booking_no),'') IS NOT NULL
+      AND (CAST(:bookingId AS uuid) IS NULL OR EXISTS(SELECT 1 FROM booking_containers bc
+        WHERE bc.booking_id=CAST(:bookingId AS uuid) AND bc.container_visit_id=v.id AND bc.container_id=c.id))`,
+    {replacements:{container:cleanNo,bookingId:bookingId || null},type:QueryTypes.SELECT,transaction});
+    if (stays.length !== 1) return {canGateOut:false,status:'EDO_SOURCE_UNRESOLVED',reason:'Chưa xác định duy nhất B/L của đúng lượt lưu bãi để kiểm tra e-D/O.'};
 
     // 1. Tìm eDO liên quan đến container
     let matchedEdo = null;
     let matchedCont = null;
 
-    const deliveryOrders = await repo.listDos();
+    const deliveryOrders = await repo.listDos({ transaction });
     for (const edo of deliveryOrders) {
+      if (repo.norm(edo.blNumber) !== repo.norm(stays[0].bl)) continue;
       const cont = (edo.containers || []).find(c => c.containerNumber === cleanNo);
       if (cont) {
-        // Ưu tiên e-D/O đang hiệu lực: một e-D/O cũ đã hủy không được che e-D/O mới của cùng container
-        if (!matchedEdo || matchedEdo.status === 'CANCELLED') { matchedEdo = edo; matchedCont = cont; }
-        if (matchedEdo.status !== 'CANCELLED') break;
+        // Repository order is newest first; never reuse a previous cancelled,
+        // held or unrelated consignment to authorize this booked stay.
+        matchedEdo = edo; matchedCont = cont; break;
       }
     }
 
@@ -1858,11 +1866,14 @@ class ShippingLineService {
         status: 'EDO_CANCELLED',
       };
     }
+    if (matchedEdo.status === 'HELD') return {canGateOut:false,status:'EDO_HELD',reason:matchedEdo.notes || 'Lệnh giao hàng e-D/O đang bị tạm giữ.'};
+    if (!['ISSUED','EXPIRED'].includes(matchedEdo.status)) return {canGateOut:false,status:'EDO_NOT_RELEASED',reason:'Lệnh e-D/O chưa được phát hành hoặc chưa giải phóng hàng.'};
 
     // 3. Kiểm tra thời hạn hiệu lực
     const now = new Date();
-    const validUntilDate = new Date(matchedEdo.validUntil);
-    if (!isNaN(validUntilDate) && now > validUntilDate) {
+    const validUntilDate = new Date(repo.toDb(matchedEdo.validUntil));
+    if (!matchedEdo.validUntil || isNaN(validUntilDate.getTime())) return {canGateOut:false,status:'EDO_INVALID_VALIDITY',reason:'Lệnh e-D/O chưa có thời hạn hiệu lực hợp lệ.'};
+    if (now > validUntilDate) {
       return {
         canGateOut: false,
         reason: `Lệnh giao hàng eDO đã hết hạn hiệu lực lúc ${matchedEdo.validUntil}`,
@@ -1888,6 +1899,6 @@ class ShippingLineService {
 // Chuyến tàu, manifest, cut-off và SI được lưu trong DB: xem shippingLine.state.js
 // These methods use repository rows only. Hydrating the unrelated document
 // arrays would acquire another connection while the caller holds a transaction.
-module.exports = wrapService(new ShippingLineService(), { skip: ['checkEdoEligibility', 'issueEdo'] });
+module.exports = wrapService(new ShippingLineService(), { skip: ['checkEdoEligibility', 'issueEdo', 'verifyEdoForGateOut'] });
 module.exports.validateContainerNumberISO = validateContainerNumberISO;
 
