@@ -1226,6 +1226,71 @@ class ShippingLineService {
           throw new Error(`Xung đột container: Container ${cNo} đã thuộc vận đơn ${dupBl.blNumber} trong cùng chuyến tàu ${voyageNo}. Theo quy tắc hàng hải quốc tế, một container chỉ thuộc duy nhất một B/L trong cùng một chuyến.`);
         }
       }
+
+      // Kiểm tra container đã có lệnh dịch vụ ePort hoặc booking khác chưa hoàn tất hay chưa
+      const containerNumbers = [...new Set(containers.map(c => (c.containerNumber || '').trim().toUpperCase()).filter(Boolean))];
+      if (containerNumbers.length > 0 && repo.sequelize) {
+        const eportBusy = await repo.sequelize.query(
+          `SELECT DISTINCT ON (UPPER(cs->>'containerNumber'))
+                  UPPER(cs->>'containerNumber') AS "containerNumber",
+                  COALESCE(r2.number, d2.number, 'lệnh dịch vụ') AS "referenceCode"
+           FROM eport_service_drafts d2
+           JOIN eport_service_order_states o2 ON o2.draft_id = d2.id
+           LEFT JOIN eport_service_registrations r2 ON r2.draft_id = d2.id
+           CROSS JOIN LATERAL jsonb_array_elements(COALESCE(d2.container_snapshots, '[]'::jsonb)) cs
+           WHERE UPPER(cs->>'containerNumber') IN (:numbers)
+             AND o2.status NOT IN ('DRAFT', 'CANCELLED', 'REJECTED')
+             AND NOT EXISTS (
+               SELECT 1 FROM containers c
+               WHERE UPPER(c.container_no) = UPPER(cs->>'containerNumber')
+                 AND c.left_at IS NOT NULL AND c.left_at > d2.created_at
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM gate_transactions g
+               WHERE UPPER(g.container_number) = UPPER(cs->>'containerNumber')
+                 AND g.gate_type = 'gate_out' AND g.status = 'completed'
+                 AND g.checked_at > d2.created_at
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM export_booking_containers e
+               WHERE UPPER(e.container_no) = UPPER(cs->>'containerNumber')
+                 AND e.loaded_at IS NOT NULL AND e.loaded_at > d2.created_at
+             )
+           ORDER BY UPPER(cs->>'containerNumber'), d2.created_at DESC`,
+          { replacements: { numbers: containerNumbers }, type: QueryTypes.SELECT },
+        ).catch(err => (err?.original?.code === '42P01' || err?.parent?.code === '42P01' ? [] : Promise.reject(err)));
+
+        if (eportBusy.length > 0) {
+          const msg = eportBusy
+            .map(row => `${row.containerNumber}: container đang có lệnh dịch vụ ${row.referenceCode} chưa hoàn tất (chưa được hủy hoặc chưa giao xong). Không thể thêm vào vận đơn mới trước khi lệnh cũ hoàn tất hoặc bị hủy.`)
+            .join('\n');
+          const err = new Error(msg);
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const bookingBusy = await repo.sequelize.query(
+          `SELECT DISTINCT ON (UPPER(ct.container_no))
+                  UPPER(ct.container_no) AS "containerNumber",
+                  COALESCE(bk.booking_code, bk.id::text) AS "referenceCode"
+           FROM booking_containers bc
+           JOIN bookings bk ON bk.id = bc.booking_id
+           JOIN containers ct ON ct.id = bc.container_id
+           WHERE UPPER(ct.container_no) IN (:numbers)
+             AND bk.status::text IN ('pending', 'approved', 'ready', 'checked_in')
+           ORDER BY UPPER(ct.container_no), bk.created_at DESC`,
+          { replacements: { numbers: containerNumbers }, type: QueryTypes.SELECT },
+        ).catch(err => (err?.original?.code === '42P01' || err?.parent?.code === '42P01' ? [] : Promise.reject(err)));
+
+        if (bookingBusy.length > 0) {
+          const msg = bookingBusy
+            .map(row => `${row.containerNumber}: container đang thuộc booking ${row.referenceCode} chưa hoàn tất. Không thể thêm vào vận đơn mới trước khi booking cũ hoàn tất hoặc bị hủy.`)
+            .join('\n');
+          const err = new Error(msg);
+          err.statusCode = 409;
+          throw err;
+        }
+      }
     }
 
     // Tự động tính tổng trọng lượng VGM từ container nếu chưa có
