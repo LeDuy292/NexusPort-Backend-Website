@@ -34,7 +34,7 @@ SELECT c.container_no AS ""ContainerNo"", MIN(b.appointment_start) AS ""Appointm
 FROM bookings b
 JOIN booking_containers bc ON bc.booking_id = b.id
 JOIN containers c ON c.id = bc.container_id
-WHERE lower(b.status::text) IN ('approved', 'ready', 'checkedin')
+WHERE lower(b.status::text) IN ('approved', 'ready', 'checked_in', 'checkedin')
   AND lower(b.booking_type::text) = 'pickup'
   AND b.appointment_start BETWEEN now() - interval '24 hours' AND now() + interval '24 hours'
 GROUP BY c.container_no
@@ -56,7 +56,8 @@ LIMIT 100").ToListAsync(cancellationToken);
             if (container == null || !positionById.TryGetValue(container.Id, out var position)) continue;
             var slot = position.Slot;
             var blockingCount = positions.Count(p => p.Slot.YardBlockId == slot.YardBlockId &&
-                p.Slot.Bay == slot.Bay && p.Slot.Row == slot.Row && p.Slot.Tier > slot.Tier);
+                (p.Slot.Bay == slot.Bay || p.Slot.Bay == slot.Bay - 1 || p.Slot.Bay == slot.Bay + 1) &&
+                p.Slot.Row == slot.Row && p.Slot.Tier > slot.Tier);
             if (blockingCount == 0) continue;
             result.Add(new RestackRiskDto
             {
@@ -95,11 +96,21 @@ LIMIT 100").ToListAsync(cancellationToken);
         if (!current.CanExecute)
             throw new ValidationException("BufferSlots", current.ValidationMessage);
         dto.Steps = null;
-        var activePlan = await _context.Set<YardRestackPlan>().AnyAsync(p =>
-            p.TargetContainerNo == dto.TargetContainerNo.Trim().ToUpper() &&
-            (p.Status == "Draft" || p.Status == "In_Progress"), cancellationToken);
+        var involvedContainers = current.BlockingContainers
+            .Select(b => b.ContainerNo.Trim().ToUpperInvariant())
+            .Append(dto.TargetContainerNo.Trim().ToUpperInvariant())
+            .Distinct()
+            .ToArray();
+        var activePlan = await _context.Set<YardRestackPlan>()
+            .Include(p => p.Steps)
+            .AnyAsync(p =>
+                (p.Status == "Draft" || p.Status == "In_Progress") &&
+                (involvedContainers.Contains(p.TargetContainerNo.ToUpper()) ||
+                 p.Steps.Any(s => s.Status != "Completed" && s.Status != "Cancelled" &&
+                                  involvedContainers.Contains(s.ContainerNo.ToUpper()))),
+                cancellationToken);
         if (activePlan)
-            throw new ValidationException("Plan", "Container đã có kế hoạch đảo chuyển chưa kết thúc.");
+            throw new ValidationException("Plan", "Container mục tiêu hoặc container chắn đang nằm trong một kế hoạch đảo chuyển khác chưa kết thúc.");
 
         var planCode = $"RST-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid():N}"[..25];
 
@@ -170,6 +181,8 @@ LIMIT 100").ToListAsync(cancellationToken);
             // 1. Các bước dời cont chặn sang slot đệm
             foreach (var blk in analysis.BlockingContainers)
             {
+                var blkTypeUpper = (blk.ContainerType ?? string.Empty).Trim().ToUpperInvariant();
+                var moveFee = (blkTypeUpper.StartsWith("2") || blkTypeUpper.Contains("20")) ? 350000m : 550000m;
                 plan.Steps.Add(new YardRestackPlanStep(
                     planId: plan.Id,
                     stepNumber: stepOrder++,
@@ -182,7 +195,7 @@ LIMIT 100").ToListAsync(cancellationToken);
                     equipmentCode: plan.AssignedEquipmentCode,
                     operatorName: plan.AssignedOperatorName,
                     estimatedDurationMinutes: 2,
-                    fee: 250000m,
+                    fee: moveFee,
                     reason: blk.Reason
                 ));
             }
@@ -564,6 +577,15 @@ LIMIT 100").ToListAsync(cancellationToken);
         foreach (var s in plan.Steps.Where(s => s.Status != "Completed"))
         {
             s.Status = "Cancelled";
+            if (s.YardTaskId.HasValue)
+            {
+                var linkedTask = await _context.Set<YardTask>().FindAsync(new object[] { s.YardTaskId.Value }, cancellationToken);
+                if (linkedTask != null && !string.Equals(linkedTask.Status, "Completed", StringComparison.OrdinalIgnoreCase))
+                {
+                    linkedTask.Status = "Cancelled";
+                    linkedTask.EndTime = DateTime.UtcNow;
+                }
+            }
         }
 
         await _context.SaveChangesAsync(cancellationToken);

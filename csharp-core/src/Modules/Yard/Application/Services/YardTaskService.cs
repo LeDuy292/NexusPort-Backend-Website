@@ -245,7 +245,8 @@ public class YardTaskService : IYardTaskService
                 throw new ValidationException("FromLocation", "Container không còn ở ô nguồn của lệnh di chuyển.");
             if (await _context.Set<ContainerPosition>().AnyAsync(p => p.IsCurrent &&
                 p.Slot.YardBlockId == currentPosition.Slot.YardBlockId &&
-                p.Slot.Bay == currentPosition.Slot.Bay && p.Slot.Row == currentPosition.Slot.Row &&
+                (p.Slot.Bay == currentPosition.Slot.Bay || p.Slot.Bay == currentPosition.Slot.Bay - 1 || p.Slot.Bay == currentPosition.Slot.Bay + 1) &&
+                p.Slot.Row == currentPosition.Slot.Row &&
                 p.Slot.Tier > currentPosition.Slot.Tier, cancellationToken))
                 throw new ValidationException("Stack", "Container còn bị đè; cần xử lý các container phía trên trước.");
             if (string.IsNullOrWhiteSpace(task.ToLocation) ||
