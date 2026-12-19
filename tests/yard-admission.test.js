@@ -1,6 +1,7 @@
 'use strict';
 jest.mock('../src/config/database', () => ({ sequelize: { query: jest.fn(), transaction: jest.fn() } }));
 jest.mock('../src/modules/booking-dispatch/dispatch.service', () => ({ act: jest.fn() }));
+jest.mock('../src/config/socket', () => ({emitToDriver:jest.fn(),emitToDispatchers:jest.fn()}));
 const { sequelize } = require('../src/config/database');
 const { act } = require('../src/modules/booking-dispatch/dispatch.service');
 const admission = require('../src/modules/booking-dispatch/yard-admission');
@@ -43,6 +44,26 @@ test('the persisted pause prevents the worker from selecting or calling vehicles
   await admission.runAutoAdmission();
   expect(sequelize.query).toHaveBeenCalledTimes(1);
   expect(act).not.toHaveBeenCalled();
+});
+test('a rejected automatic call retains its reason without modifying readiness or physical events', async () => {
+  sequelize.query.mockResolvedValueOnce([{automatic:true}]).mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{inside:0,occupied:0}]).mockResolvedValueOnce([{id:'blocked',version:4}])
+    .mockResolvedValueOnce([]).mockResolvedValueOnce([{inside:0,occupied:0}]);
+  act.mockRejectedValueOnce(Object.assign(new Error('Chưa có vị trí thực tế trong bãi.'),{statusCode:409}));
+  await admission.runAutoAdmission();
+  const diagnostic = sequelize.query.mock.calls.find(([sql])=>sql.includes('INSERT INTO booking_admission_blocks'));
+  expect(diagnostic[1].replacements).toMatchObject({bookingId:'blocked',version:4,reason:'Chưa có vị trí thực tế trong bãi.'});
+  expect(diagnostic[0]).not.toMatch(/UPDATE bookings|UPDATE containers|UPDATE booking_dispatch_state/);
+});
+test('a new blocking reason refreshes the dispatcher and the assigned driver login', async () => {
+  const {emitToDriver,emitToDispatchers}=require('../src/config/socket');
+  sequelize.query.mockResolvedValueOnce([{automatic:true}]).mockResolvedValueOnce([])
+    .mockResolvedValueOnce([{inside:0,occupied:0}]).mockResolvedValueOnce([{id:'blocked',version:4}])
+    .mockResolvedValueOnce([{user_id:'driver-login'}]).mockResolvedValueOnce([{inside:0,occupied:0}]);
+  act.mockRejectedValueOnce(Object.assign(new Error('Chưa có điểm giao nhận'),{statusCode:409}));
+  await admission.runAutoAdmission();
+  expect(emitToDriver).toHaveBeenCalledWith('driver-login','booking:dispatch_updated',{bookingId:'blocked',kind:'admission_blocked'});
+  expect(emitToDispatchers).toHaveBeenCalledWith('booking:dispatch_updated',{bookingId:'blocked',kind:'admission_blocked'});
 });
 test('assignment requires an approved reception point and cannot move physical cargo', async () => {
   sequelize.query.mockResolvedValueOnce([]);
