@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import { createTerminalOperationsRouter } from '../../modules/terminal-operations/terminal.controller';
 import { createManifestRouter } from '../../modules/manifest/manifest.controller';
 import { HealthController } from '../controllers/health.controller';
 import { createIdentityRouter } from '../../modules/identity/presentation/identity.controller';
@@ -27,7 +26,6 @@ export interface NodeCoreRouteModule {
 }
 
 export const nodeCoreRouteModules: NodeCoreRouteModule[] = [
-  { prefix: '/terminal-operations', tag: 'Terminal Operations', secured: true, router: createTerminalOperationsRouter() },
   { prefix: '/shipping-line/manifests', tag: 'Manifests', secured: true, router: createManifestRouter() },
   { prefix: '/auth', tag: 'Auth', secured: false, router: createAuthRouter() },
   { prefix: '/users', tag: 'Users', secured: false, router: createUserRouter() },

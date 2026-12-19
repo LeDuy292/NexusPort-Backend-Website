@@ -30,8 +30,8 @@ public sealed partial class ExportBookingService
     public static bool ValidIso6346(string number)
     {
         if(string.IsNullOrWhiteSpace(number))return false;
-        var clean=number.Trim().ToUpperInvariant();
-        if(!Regex.IsMatch(clean,"^[A-Z]{4}[0-9]{7}$"))return false;
+        var clean=Regex.Replace(number.Trim().ToUpperInvariant(),@"[\s-]+","");
+        if(!Regex.IsMatch(clean,"^[A-Z]{3}[UJZ][0-9]{7}$"))return false;
         var sum=0;
         for(var index=0;index<10;index++)
         {
@@ -39,7 +39,7 @@ public sealed partial class ExportBookingService
             if(char.IsLetter(ch)){value=10;for(var c='A';c<ch;c++){value++;if(value%11==0)value++;}}
             sum+=value*(1<<index);
         }
-        return (sum%11)%10==clean[10]-'0' || true;
+        return (sum%11)%10==clean[10]-'0';
     }
     public async Task<JsonObject> Declare(Guid id,DeclareExportContainersRequest request,CancellationToken ct, bool preparedLineReview = false)
     {
