@@ -102,7 +102,7 @@ async function getBoard(date, { page: rawPage = '1', filter = 'all' } = {}, incl
 
   const { bookings, page, total, ready, absent, called } = snapshot;
   return {
-    bookings: bookings.map(b => decorate(b, now)), serverTime: params.now, policy: POLICY,
+    bookings: bookings.map(b => decorate(b, now, admission.yardSnapshot(snapshot))), serverTime: params.now, policy: POLICY,
     yard: admission.yardSnapshot(snapshot),
     counts: { ready, absent, called }, pagination: { page, pageSize: PAGE_SIZE, total },
   };
@@ -128,7 +128,7 @@ async function getBoardBooking({ bookingId, bookingCode, date }, includeGateTrip
       WHERE ${condition} AND (${scope.condition})
     ) scope ON scope.id=details.id`, params);
   if (!booking) throw fail('Booking hiện không có trong danh sách điều phối.', 404);
-  return decorate(booking, now);
+  return decorate(booking, now, await admission.snapshot());
 }
 
 module.exports = { getBoard, getBoardBooking };
