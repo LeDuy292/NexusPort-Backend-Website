@@ -35,7 +35,16 @@ router.post('/:id/:action', authorize('Driver','Dispatcher','Administrator'), ha
   }
   const allowed = req.user.role==='Driver' ? ['arrive','ready','not-ready','acknowledge'] : ['call','delay','release'];
   if (!allowed.includes(req.params.action)) throw Object.assign(new Error('Thao tác không được phép.'), {statusCode:403});
-  const booking = await service.act(req.user.id,req.user.role,req.params.id,req.params.action,req.body);
+  let booking;
+  try {
+    booking = await service.act(req.user.id,req.user.role,req.params.id,req.params.action,req.body);
+  } catch (error) {
+    if (req.params.action === 'call' && error.statusCode === 409 && Number.isInteger(req.body?.expectedVersion)) {
+      await admission.recordBlock(req.params.id, req.body.expectedVersion, error.message)
+        .catch(failure => console.error('[Booking admission diagnostic]', failure.message));
+    }
+    throw error;
+  }
   void pumpDispatchEvents();
   return { booking };
 }));

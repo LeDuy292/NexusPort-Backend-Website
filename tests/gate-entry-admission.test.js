@@ -4,9 +4,11 @@ jest.mock('../src/config/database', () => ({ sequelize: { query: jest.fn(), tran
 jest.mock('../src/modules/booking-dispatch/yard-admission', () => ({
   lock: jest.fn(), requireSpace: jest.fn(), assignDestination: jest.fn(), automaticEnabled: jest.fn(),
 }));
+jest.mock('../src/modules/booking-dispatch/pickup-readiness',()=>({requirePickupReady:jest.fn()}));
 
 const { sequelize } = require('../src/config/database');
 const yard = require('../src/modules/booking-dispatch/yard-admission');
+const {requirePickupReady}=require('../src/modules/booking-dispatch/pickup-readiness');
 const { authorizeEntry, claimInboundHardwareOpen } = require('../src/modules/gate-iot/gate-entry-admission');
 
 const transaction = {};
@@ -76,6 +78,12 @@ test('held and not-ready trips cannot be directly admitted', async () => {
   bookingAtGate({ ...booking, not_ready: true });
   await expect(authorizeEntry('officer', scan)).rejects.toThrow('chưa sẵn sàng');
   await expect(authorizeEntry('officer', scan)).rejects.toThrow('chưa sẵn sàng');
+  expect(yard.assignDestination).not.toHaveBeenCalled();
+});
+test('an existing entry permit does not bypass a pickup whose physical readiness has changed',async()=>{
+  bookingAtGate({...booking,order_id:'existing'});
+  requirePickupReady.mockRejectedValueOnce(Object.assign(new Error('Chưa có vị trí thực tế trong bãi.'),{statusCode:409}));
+  await expect(authorizeEntry('officer',scan)).rejects.toThrow('Chưa có vị trí thực tế');
   expect(yard.assignDestination).not.toHaveBeenCalled();
 });
 
