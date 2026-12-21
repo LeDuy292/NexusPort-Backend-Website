@@ -106,4 +106,26 @@ integration('Terminal actions against PostgreSQL temporary fixtures', () => {
     expect(historical.imports.map((c:any)=>c.containerNumber)).toEqual(['IMPORT-HISTORY']);
     expect(historical.importManifestIds).toHaveLength(1);
   },180000);
+  it('blocks the sixth arrival and frees capacity after an import-only manual departure',async()=>{
+    for (let i=0;i<6;i++) {
+      await client.query("INSERT INTO shipping_line_documents(doc_key,kind,data) VALUES($1,'VOYAGE',$2)",[`capacity-${i}`,{
+        vesselName:`CAPACITY SHIP ${i}`,voyageNumber:'CAP-01',eta:'2026-01-01T01:00:00Z',status:i<5?'OPERATING':'SCHEDULED',
+      }]);
+    }
+    const manifest=randomUUID();
+    await client.query('INSERT INTO shipping_manifests(id,payload) VALUES($1,$2)',[manifest,{
+      vesselName:'CAPACITY SHIP 0',voyageNumber:'CAP-01',direction:'IMPORT',status:'PORT_APPROVED',
+      containers:[{containerNumber:'CAPACITY-IMPORT',dischargeStatus:'PENDING'}],
+    }]);
+    const arrival = {...action('arrive',0),callKey:'voyage:capacity-5'};
+    const departure = {...action('depart',0),callKey:'voyage:capacity-0'};
+    expect((await service.getOverview('2026-12-21')).berths).toMatchObject({occupied:5,available:0});
+    await expect(service.act(arrival,actor)).rejects.toThrow('Đã đủ 5 tàu');
+    await expect(service.act(departure,actor)).rejects.toThrow('chưa hoàn tất dỡ');
+    await client.query(`UPDATE shipping_manifests SET payload=jsonb_set(payload,'{containers,0,dischargeStatus}','"IN_YARD"') WHERE id=$1`,[manifest]);
+    const result=await service.act(departure,actor);
+    expect(result.call).toMatchObject({departed:true,counts:{exports:0,inYard:1}});
+    expect((await service.act(arrival,actor)).call.arrived).toBe(true);
+    expect((await service.getOverview('2026-12-21')).berths).toMatchObject({occupied:5,available:0});
+  },60000);
 });
