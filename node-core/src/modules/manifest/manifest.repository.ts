@@ -29,10 +29,185 @@ const registeredEquipment = `SELECT c.id AS "containerId",c.container_no AS "con
   ct.code AS "isoType",c.iso_size_type AS "isoSizeType",c.is_reefer AS "isReefer"
   FROM containers c JOIN container_types ct ON ct.id=c.container_type_id`;
 export interface RegisteredEquipment { containerId: string; containerNumber: string; isoType: string; isoSizeType: string | null; isReefer: boolean }
+export interface BusyContainerConflict { containerNumber: string; source: 'eport' | 'booking' | 'yard'; referenceCode: string; status: string; reason: string }
 
 export class ManifestRepository {
   async lookupContainers(numbers: string[]): Promise<RegisteredEquipment[]> {
     return (await query(`${registeredEquipment} WHERE c.container_no=ANY($1::text[]) AND NOT c.identity_quarantined`, [numbers])).rows;
+  }
+  async findBusyContainers(
+    numbers: string[],
+    runner: { query: typeof query } = { query },
+  ): Promise<Map<string, BusyContainerConflict>> {
+    const normalized = [...new Set(numbers.map(n => String(n || '').trim().toUpperCase()).filter(Boolean))];
+    const conflicts = new Map<string, BusyContainerConflict>();
+    if (!normalized.length) return conflicts;
+
+    const runSafe = async (sql: string, params: unknown[]) => {
+      try {
+        return (await runner.query(sql, params)).rows as Array<{ containerNumber: string; referenceCode: string; status: string }>;
+      } catch (err) {
+        if ((err as { code?: string }).code === '42P01') return [];
+        throw err;
+      }
+    };
+
+    const eportRows = await runSafe(
+      `SELECT DISTINCT ON (UPPER(cs->>'containerNumber'))
+              UPPER(cs->>'containerNumber') AS "containerNumber",
+              COALESCE(r2.number, d2.number, 'lệnh dịch vụ') AS "referenceCode",
+              o2.status::text AS "status"
+       FROM eport_service_drafts d2
+       JOIN eport_service_order_states o2 ON o2.draft_id = d2.id
+       LEFT JOIN eport_service_registrations r2 ON r2.draft_id = d2.id
+       CROSS JOIN LATERAL jsonb_array_elements(COALESCE(d2.container_snapshots, '[]'::jsonb)) cs
+       WHERE UPPER(cs->>'containerNumber') = ANY($1::text[])
+         AND o2.status NOT IN ('DRAFT', 'CANCELLED', 'REJECTED')
+         AND NOT EXISTS (
+           SELECT 1 FROM containers c
+           WHERE UPPER(c.container_no) = UPPER(cs->>'containerNumber')
+             AND c.left_at IS NOT NULL AND c.left_at > d2.created_at
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM gate_transactions g
+           WHERE UPPER(g.container_number) = UPPER(cs->>'containerNumber')
+             AND g.gate_type = 'gate_out' AND g.status = 'completed'
+             AND g.checked_at > d2.created_at
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM export_booking_containers e
+           WHERE UPPER(e.container_no) = UPPER(cs->>'containerNumber')
+             AND e.loaded_at IS NOT NULL AND e.loaded_at > d2.created_at
+         )
+       ORDER BY UPPER(cs->>'containerNumber'), d2.created_at DESC`,
+      [normalized],
+    );
+    for (const row of eportRows) {
+      conflicts.set(row.containerNumber, {
+        containerNumber: row.containerNumber,
+        source: 'eport',
+        referenceCode: row.referenceCode,
+        status: row.status,
+        reason: `${row.containerNumber}: container đang có lệnh dịch vụ ${row.referenceCode} chưa hoàn tất (chưa được hủy hoặc chưa giao xong). Không thể thêm vào vận đơn mới trước khi lệnh cũ hoàn tất hoặc bị hủy.`,
+      });
+    }
+
+    const bookingRows = await runSafe(
+      `SELECT DISTINCT ON (UPPER(ct.container_no))
+              UPPER(ct.container_no) AS "containerNumber",
+              COALESCE(bk.booking_code, bk.id::text) AS "referenceCode",
+              bk.status::text AS "status"
+       FROM booking_containers bc
+       JOIN bookings bk ON bk.id = bc.booking_id
+       JOIN containers ct ON ct.id = bc.container_id
+       WHERE UPPER(ct.container_no) = ANY($1::text[])
+         AND bk.status::text IN ('pending', 'approved', 'ready', 'checked_in')
+       ORDER BY UPPER(ct.container_no), bk.created_at DESC`,
+      [normalized],
+    );
+    for (const row of bookingRows) {
+      if (!conflicts.has(row.containerNumber)) {
+        conflicts.set(row.containerNumber, {
+          containerNumber: row.containerNumber,
+          source: 'booking',
+          referenceCode: row.referenceCode,
+          status: row.status,
+          reason: `${row.containerNumber}: container đang thuộc booking ${row.referenceCode} chưa hoàn tất. Không thể thêm vào vận đơn mới trước khi booking cũ hoàn tất hoặc bị hủy.`,
+        });
+      }
+    }
+
+    return conflicts;
+  }
+  async findDirectionConflicts(
+    numbers: string[],
+    direction?: string,
+    runner: { query: typeof query } = { query },
+  ): Promise<Map<string, BusyContainerConflict>> {
+    const dir = String(direction || '').trim().toUpperCase();
+    const conflicts = new Map<string, BusyContainerConflict>();
+    if (dir !== 'IMPORT' && dir !== 'EXPORT') return conflicts;
+    const normalized = [...new Set(numbers.map(n => String(n || '').trim().toUpperCase()).filter(Boolean))];
+    if (!normalized.length) return conflicts;
+
+    const safeSet = async (sql: string, params: unknown[]) => {
+      try {
+        const res = await runner.query(sql, params);
+        return new Set(res.rows.map(r => String(r.containerNumber || '').toUpperCase()).filter(Boolean));
+      } catch (err) {
+        if ((err as { code?: string }).code === '42P01') return new Set<string>();
+        throw err;
+      }
+    };
+
+    const inYardPos = await safeSet(
+      `SELECT DISTINCT UPPER(c.container_no) AS "containerNumber"
+       FROM container_positions cp
+       JOIN containers c ON c.id = cp.container_id
+       WHERE cp.is_current = true AND UPPER(c.container_no) = ANY($1::text[])`,
+      [normalized],
+    );
+    const inYardPyr = await safeSet(
+      `SELECT DISTINCT UPPER(container_no) AS "containerNumber"
+       FROM persistent_yard_reservations
+       WHERE UPPER(container_no) = ANY($1::text[])
+         AND LOWER(COALESCE(status, '')) IN ('in_yard', 'occupied')`,
+      [normalized],
+    );
+    const inYard = new Set([...inYardPos, ...inYardPyr]);
+
+    if (dir === 'IMPORT') {
+      for (const no of normalized) {
+        if (!inYard.has(no)) {
+          conflicts.set(no, {
+            containerNumber: no,
+            source: 'yard',
+            referenceCode: 'NOT_IN_YARD',
+            status: 'NOT_IN_YARD',
+            reason: `${no}: container chưa nằm trong bãi. Vận đơn chiều nhập chỉ được chọn container đã nằm trong bãi.`,
+          });
+        }
+      }
+      return conflicts;
+    }
+
+    // dir === 'EXPORT': chỉ lấy container CHƯA nằm trong bãi và CHƯA giữ vị trí
+    const reservedYsr = await safeSet(
+      `SELECT DISTINCT UPPER(c.container_no) AS "containerNumber"
+       FROM yard_slot_reservations r
+       JOIN containers c ON c.id = r.container_id
+       WHERE r.reserved_to IS NULL AND UPPER(c.container_no) = ANY($1::text[])`,
+      [normalized],
+    );
+    const reservedPyr = await safeSet(
+      `SELECT DISTINCT UPPER(container_no) AS "containerNumber"
+       FROM persistent_yard_reservations
+       WHERE UPPER(container_no) = ANY($1::text[])
+         AND LOWER(COALESCE(status, '')) = 'reserved'`,
+      [normalized],
+    );
+    const reserved = new Set([...reservedYsr, ...reservedPyr]);
+
+    for (const no of normalized) {
+      if (inYard.has(no)) {
+        conflicts.set(no, {
+          containerNumber: no,
+          source: 'yard',
+          referenceCode: 'IN_YARD',
+          status: 'IN_YARD',
+          reason: `${no}: container đang nằm trong bãi. Vận đơn chiều xuất chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
+        });
+      } else if (reserved.has(no)) {
+        conflicts.set(no, {
+          containerNumber: no,
+          source: 'yard',
+          referenceCode: 'RESERVED',
+          status: 'RESERVED',
+          reason: `${no}: container đã được giữ vị trí bãi. Vận đơn chiều xuất chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
+        });
+      }
+    }
+    return conflicts;
   }
   async usedBillNumbers(owner: string, numbers: string[], excludeManifestId?: string): Promise<string[]> {
     if (excludeManifestId) return (await query('SELECT bl_number FROM shipping_manifest_bills WHERE owner_id=$1 AND bl_number=ANY($2::text[]) AND manifest_id<>$3', [owner, numbers, excludeManifestId])).rows.map(r => r.bl_number);
@@ -40,6 +215,78 @@ export class ManifestRepository {
   }
   async lookupContainer(number: string): Promise<RegisteredEquipment | null> {
     return (await query(`${registeredEquipment} WHERE c.container_no=$1 AND NOT c.identity_quarantined`, [number])).rows[0] ?? null;
+  }
+  async searchAvailableContainers(queryText = '', limit = 20, direction?: string): Promise<RegisteredEquipment[]> {
+    const clean = String(queryText || '').trim().toUpperCase().replace(/[\s-]+/g, '');
+    const dir = String(direction || '').trim().toUpperCase();
+    const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const contains = clean ? `%${clean}%` : '%';
+    const prefix = clean ? `${clean}%` : '%';
+
+    const inYardExpr = `(
+      EXISTS (SELECT 1 FROM container_positions cp WHERE cp.container_id = c.id AND cp.is_current = true)
+      OR EXISTS (SELECT 1 FROM persistent_yard_reservations pyr WHERE UPPER(pyr.container_no) = UPPER(c.container_no) AND LOWER(COALESCE(pyr.status, '')) IN ('in_yard', 'occupied'))
+    )`;
+    const reservedExpr = `(
+      EXISTS (SELECT 1 FROM yard_slot_reservations r WHERE r.container_id = c.id AND r.reserved_to IS NULL)
+      OR EXISTS (SELECT 1 FROM persistent_yard_reservations pyr WHERE UPPER(pyr.container_no) = UPPER(c.container_no) AND LOWER(COALESCE(pyr.status, '')) = 'reserved')
+    )`;
+    const directionClause = dir === 'IMPORT'
+      ? `AND ${inYardExpr}`
+      : dir === 'EXPORT'
+        ? `AND NOT ${inYardExpr} AND NOT ${reservedExpr}`
+        : '';
+
+    try {
+      return (await query(
+        `${registeredEquipment}
+         WHERE NOT c.identity_quarantined
+           AND ($1 = '' OR UPPER(c.container_no) LIKE $2)
+           ${directionClause}
+           AND NOT EXISTS (
+             SELECT 1 FROM eport_service_drafts d2
+             JOIN eport_service_order_states o2 ON o2.draft_id = d2.id
+             WHERE o2.status NOT IN ('DRAFT', 'CANCELLED', 'REJECTED')
+               AND EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(COALESCE(d2.container_snapshots, '[]'::jsonb)) cs
+                 WHERE UPPER(cs->>'containerNumber') = UPPER(c.container_no)
+               )
+               AND NOT (c.left_at IS NOT NULL AND c.left_at > d2.created_at)
+               AND NOT EXISTS (
+                 SELECT 1 FROM gate_transactions g
+                 WHERE UPPER(g.container_number) = UPPER(c.container_no)
+                   AND g.gate_type = 'gate_out' AND g.status = 'completed'
+                   AND g.checked_at > d2.created_at
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM export_booking_containers e
+                 WHERE UPPER(e.container_no) = UPPER(c.container_no)
+                   AND e.loaded_at IS NOT NULL AND e.loaded_at > d2.created_at
+               )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM booking_containers bc
+             JOIN bookings bk ON bk.id = bc.booking_id
+             WHERE bc.container_id = c.id
+               AND bk.status::text IN ('pending', 'approved', 'ready', 'checked_in')
+           )
+         ORDER BY (CASE WHEN $1 <> '' AND UPPER(c.container_no) LIKE $3 THEN 0 ELSE 1 END), c.container_no ASC
+         LIMIT $4`,
+        [clean, contains, prefix, safeLimit],
+      )).rows;
+    } catch (err) {
+      if ((err as { code?: string }).code === '42P01') {
+        return (await query(
+          `${registeredEquipment}
+           WHERE NOT c.identity_quarantined
+             AND ($1 = '' OR UPPER(c.container_no) LIKE $2)
+           ORDER BY (CASE WHEN $1 <> '' AND UPPER(c.container_no) LIKE $3 THEN 0 ELSE 1 END), c.container_no ASC
+           LIMIT $4`,
+          [clean, contains, prefix, safeLimit],
+        )).rows;
+      }
+      throw err;
+    }
   }
   async list(owner: string, direction?: string): Promise<ManifestSummary[]> {
     return (await query(`SELECT jsonb_build_object(
@@ -65,6 +312,10 @@ export class ManifestRepository {
       const byNumber = new Map(equipment.map(c => [c.containerNumber, c]));
       const missing = numbers.filter(number => !byNumber.has(number));
       if (missing.length) throw new ValidationError(`Container không tồn tại trong hệ thống: ${missing.join(', ')}. Vui lòng khai báo container trước.`);
+      const busy = await this.findBusyContainers(numbers, client);
+      if (busy.size) throw new ConflictError([...busy.values()].map(item => item.reason).join('\n'));
+      const dirConflicts = await this.findDirectionConflicts(numbers, input.direction, client);
+      if (dirConflicts.size) throw new ConflictError([...dirConflicts.values()].map(item => item.reason).join('\n'));
       input = { ...input, bills: input.bills.map(b => ({ ...b, containers: b.containers.map(c => ({ ...c, ...byNumber.get(c.containerNumber)! })) })) };
       const existing = await client.query('SELECT * FROM shipping_manifests WHERE owner_id=$1 AND request_key=$2 FOR UPDATE', [owner, input.requestKey]);
       const row = existing.rows[0] as { id: string; payload: ReturnType<typeof buildManifest>; revision: number; created_at: Date } | undefined;
@@ -127,7 +378,7 @@ export class ManifestRepository {
     LEFT JOIN shipping_line_accounts sla ON sla.user_id = sm.owner_id
     LEFT JOIN shipping_lines sl ON sl.id = sla.shipping_line_id
     WHERE sm.payload->>'sentToPortAt' IS NOT NULL 
-       OR sm.payload->>'status' IN ('SENT_TO_PORT', 'PORT_APPROVED', 'RECONCILED')
+       OR sm.payload->>'status' IN ('SENT_TO_PORT', 'PORT_APPROVED', 'DISCHARGING', 'RECONCILED')
     ORDER BY sm.created_at DESC`);
     return result.rows.map(r => r.document);
   }

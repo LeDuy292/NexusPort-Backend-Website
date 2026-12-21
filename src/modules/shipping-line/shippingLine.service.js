@@ -1226,6 +1226,71 @@ class ShippingLineService {
           throw new Error(`Xung đột container: Container ${cNo} đã thuộc vận đơn ${dupBl.blNumber} trong cùng chuyến tàu ${voyageNo}. Theo quy tắc hàng hải quốc tế, một container chỉ thuộc duy nhất một B/L trong cùng một chuyến.`);
         }
       }
+
+      // Kiểm tra container đã có lệnh dịch vụ ePort hoặc booking khác chưa hoàn tất hay chưa
+      const containerNumbers = [...new Set(containers.map(c => (c.containerNumber || '').trim().toUpperCase()).filter(Boolean))];
+      if (containerNumbers.length > 0 && repo.sequelize) {
+        const eportBusy = await repo.sequelize.query(
+          `SELECT DISTINCT ON (UPPER(cs->>'containerNumber'))
+                  UPPER(cs->>'containerNumber') AS "containerNumber",
+                  COALESCE(r2.number, d2.number, 'lệnh dịch vụ') AS "referenceCode"
+           FROM eport_service_drafts d2
+           JOIN eport_service_order_states o2 ON o2.draft_id = d2.id
+           LEFT JOIN eport_service_registrations r2 ON r2.draft_id = d2.id
+           CROSS JOIN LATERAL jsonb_array_elements(COALESCE(d2.container_snapshots, '[]'::jsonb)) cs
+           WHERE UPPER(cs->>'containerNumber') IN (:numbers)
+             AND o2.status NOT IN ('DRAFT', 'CANCELLED', 'REJECTED')
+             AND NOT EXISTS (
+               SELECT 1 FROM containers c
+               WHERE UPPER(c.container_no) = UPPER(cs->>'containerNumber')
+                 AND c.left_at IS NOT NULL AND c.left_at > d2.created_at
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM gate_transactions g
+               WHERE UPPER(g.container_number) = UPPER(cs->>'containerNumber')
+                 AND g.gate_type = 'gate_out' AND g.status = 'completed'
+                 AND g.checked_at > d2.created_at
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM export_booking_containers e
+               WHERE UPPER(e.container_no) = UPPER(cs->>'containerNumber')
+                 AND e.loaded_at IS NOT NULL AND e.loaded_at > d2.created_at
+             )
+           ORDER BY UPPER(cs->>'containerNumber'), d2.created_at DESC`,
+          { replacements: { numbers: containerNumbers }, type: QueryTypes.SELECT },
+        ).catch(err => (err?.original?.code === '42P01' || err?.parent?.code === '42P01' ? [] : Promise.reject(err)));
+
+        if (eportBusy.length > 0) {
+          const msg = eportBusy
+            .map(row => `${row.containerNumber}: container đang có lệnh dịch vụ ${row.referenceCode} chưa hoàn tất (chưa được hủy hoặc chưa giao xong). Không thể thêm vào vận đơn mới trước khi lệnh cũ hoàn tất hoặc bị hủy.`)
+            .join('\n');
+          const err = new Error(msg);
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const bookingBusy = await repo.sequelize.query(
+          `SELECT DISTINCT ON (UPPER(ct.container_no))
+                  UPPER(ct.container_no) AS "containerNumber",
+                  COALESCE(bk.booking_code, bk.id::text) AS "referenceCode"
+           FROM booking_containers bc
+           JOIN bookings bk ON bk.id = bc.booking_id
+           JOIN containers ct ON ct.id = bc.container_id
+           WHERE UPPER(ct.container_no) IN (:numbers)
+             AND bk.status::text IN ('pending', 'approved', 'ready', 'checked_in')
+           ORDER BY UPPER(ct.container_no), bk.created_at DESC`,
+          { replacements: { numbers: containerNumbers }, type: QueryTypes.SELECT },
+        ).catch(err => (err?.original?.code === '42P01' || err?.parent?.code === '42P01' ? [] : Promise.reject(err)));
+
+        if (bookingBusy.length > 0) {
+          const msg = bookingBusy
+            .map(row => `${row.containerNumber}: container đang thuộc booking ${row.referenceCode} chưa hoàn tất. Không thể thêm vào vận đơn mới trước khi booking cũ hoàn tất hoặc bị hủy.`)
+            .join('\n');
+          const err = new Error(msg);
+          err.statusCode = 409;
+          throw err;
+        }
+      }
     }
 
     // Tự động tính tổng trọng lượng VGM từ container nếu chưa có
@@ -1759,20 +1824,28 @@ class ShippingLineService {
   // ═══════════════════════════════════════════════════════════════════════════
   // 6. PORT GATE OUT INTEGRATION (TÍCH HỢP CỔNG CẢNG)
   // ═══════════════════════════════════════════════════════════════════════════
-  async verifyEdoForGateOut(containerNumber) {
+  async verifyEdoForGateOut(containerNumber, { transaction, bookingId } = {}) {
     const cleanNo = (containerNumber || '').toUpperCase().trim();
+    const stays = await repo.sequelize.query(`SELECT DISTINCT v.bl_booking_no AS bl FROM container_visits v
+      JOIN containers c ON c.id=v.container_id WHERE upper(trim(c.container_no))=:container
+      AND v.visit_status='active' AND NULLIF(trim(v.bl_booking_no),'') IS NOT NULL
+      AND (CAST(:bookingId AS uuid) IS NULL OR EXISTS(SELECT 1 FROM booking_containers bc
+        WHERE bc.booking_id=CAST(:bookingId AS uuid) AND bc.container_visit_id=v.id AND bc.container_id=c.id))`,
+    {replacements:{container:cleanNo,bookingId:bookingId || null},type:QueryTypes.SELECT,transaction});
+    if (stays.length !== 1) return {canGateOut:false,status:'EDO_SOURCE_UNRESOLVED',reason:'Chưa xác định duy nhất B/L của đúng lượt lưu bãi để kiểm tra e-D/O.'};
 
     // 1. Tìm eDO liên quan đến container
     let matchedEdo = null;
     let matchedCont = null;
 
-    const deliveryOrders = await repo.listDos();
+    const deliveryOrders = await repo.listDos({ transaction });
     for (const edo of deliveryOrders) {
+      if (repo.norm(edo.blNumber) !== repo.norm(stays[0].bl)) continue;
       const cont = (edo.containers || []).find(c => c.containerNumber === cleanNo);
       if (cont) {
-        // Ưu tiên e-D/O đang hiệu lực: một e-D/O cũ đã hủy không được che e-D/O mới của cùng container
-        if (!matchedEdo || matchedEdo.status === 'CANCELLED') { matchedEdo = edo; matchedCont = cont; }
-        if (matchedEdo.status !== 'CANCELLED') break;
+        // Repository order is newest first; never reuse a previous cancelled,
+        // held or unrelated consignment to authorize this booked stay.
+        matchedEdo = edo; matchedCont = cont; break;
       }
     }
 
@@ -1793,11 +1866,14 @@ class ShippingLineService {
         status: 'EDO_CANCELLED',
       };
     }
+    if (matchedEdo.status === 'HELD') return {canGateOut:false,status:'EDO_HELD',reason:matchedEdo.notes || 'Lệnh giao hàng e-D/O đang bị tạm giữ.'};
+    if (!['ISSUED','EXPIRED'].includes(matchedEdo.status)) return {canGateOut:false,status:'EDO_NOT_RELEASED',reason:'Lệnh e-D/O chưa được phát hành hoặc chưa giải phóng hàng.'};
 
     // 3. Kiểm tra thời hạn hiệu lực
     const now = new Date();
-    const validUntilDate = new Date(matchedEdo.validUntil);
-    if (!isNaN(validUntilDate) && now > validUntilDate) {
+    const validUntilDate = new Date(repo.toDb(matchedEdo.validUntil));
+    if (!matchedEdo.validUntil || isNaN(validUntilDate.getTime())) return {canGateOut:false,status:'EDO_INVALID_VALIDITY',reason:'Lệnh e-D/O chưa có thời hạn hiệu lực hợp lệ.'};
+    if (now > validUntilDate) {
       return {
         canGateOut: false,
         reason: `Lệnh giao hàng eDO đã hết hạn hiệu lực lúc ${matchedEdo.validUntil}`,

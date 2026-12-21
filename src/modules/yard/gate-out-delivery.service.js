@@ -9,7 +9,6 @@ const shippingLineService = require('../shipping-line/shippingLine.service');
 const { assertDriverHandedOver } = require('./gate-out-handover-guard');
 const {
   emitContainerReadyForGateOut,
-  emitContainerGatedOut,
   emitYardFlowStepUpdated,
   emitTripStatusUpdated,
 } = require('../../config/socket');
@@ -36,18 +35,21 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  *    chuyển đúng sang bước "Đến cổng ra / Qua cổng ra (Gate Out)".
  *  - Chỉ khi xe thực sự quét biển số & qua Cổng Ra (GATE-02) mới ghi gate_out completed và hoàn thành chuyến.
  */
-async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo = null) {
+async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo = null, bookingCode = '', externalTransaction = null) {
   const contNo = String(containerNo || '').trim().toUpperCase();
   if (!contNo) return;
   try {
     let updatedTrip = null;
-    await sequelize.transaction(async (transaction) => {
+    const synchronize = async (transaction) => {
       const [gin] = await sequelize.query(`
         SELECT g.id, g.booking_id, g.driver_id, g.truck_id, g.checked_at, b.vehicle_plate, b.booking_type::text AS booking_type
         FROM gate_transactions g JOIN bookings b ON b.id = g.booking_id
         WHERE upper(g.container_number) = :contNo AND g.gate_type = 'gate_in' AND g.status = 'completed'
-        ORDER BY g.checked_at DESC LIMIT 1`, { replacements: { contNo }, type: 'SELECT', transaction });
-      if (!gin) return;
+          AND upper(b.booking_code)=:bookingCode
+          AND NOT EXISTS(SELECT 1 FROM gate_transactions x WHERE x.booking_id=g.booking_id
+            AND x.gate_type='gate_out' AND x.status='completed' AND x.checked_at>=g.checked_at)
+        ORDER BY g.checked_at DESC LIMIT 1 FOR UPDATE OF b`, { replacements: { contNo, bookingCode: String(bookingCode || '').trim().toUpperCase() }, type: 'SELECT', transaction });
+      if (!gin) throw Object.assign(new Error('Chưa có lượt Gate In đang hoạt động đúng booking để hoàn tất giao nhận.'), {statusCode:409});
 
       // Xác định mã cổng ra (mặc định GATE-02)
       let outGateCode = 'GATE-02';
@@ -73,7 +75,7 @@ async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo =
       await sequelize.query(`
         UPDATE yard_tasks
            SET "Status" = 'Completed', "UpdatedAt" = now()
-         WHERE (booking_id = :bid OR UPPER(TRIM("ContainerNo")) = :contNo)
+         WHERE booking_id = :bid AND UPPER(TRIM("ContainerNo")) = :contNo
            AND "IsDeleted" = false
            AND lower("Status") NOT IN ('completed', 'cancelled', 'canceled')`,
         { replacements: { bid: gin.booking_id, contNo }, transaction }
@@ -128,20 +130,25 @@ async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo =
           gateOutCode: outGateCode,
         };
       }
-    });
+    };
+    if (externalTransaction) await synchronize(externalTransaction);
+    else await sequelize.transaction(synchronize);
 
     if (updatedTrip && typeof emitTripStatusUpdated === 'function') {
-      emitTripStatusUpdated(updatedTrip, 'Container Delivered');
+      const publish = () => emitTripStatusUpdated(updatedTrip, 'Container Delivered');
+      if (externalTransaction) externalTransaction.afterCommit(publish);
+      else publish();
     }
   } catch (error) {
     console.warn('[Confirm Gate Out] đồng bộ trạng thái đến cổng ra thất bại:', error.message);
+    throw error;
   }
 }
 
 /**
  * Giải phóng triệt để toạ độ và ô bãi trên Sơ đồ Bãi 2D khi container đã xuất cổng (COMPLETED).
  */
-async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null) {
+async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null, transaction = undefined) {
   if (!containerId) return;
   const contNo = String(containerId).trim().toUpperCase();
   try {
@@ -151,8 +158,8 @@ async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null)
       SET reserved_to = NOW()
       WHERE container_id IN (
         SELECT id FROM containers WHERE UPPER(TRIM(container_no)) = :contNo
-      ) AND reserved_to IS NULL
-    `, { replacements: { contNo } });
+      ) AND reserved_to IS NULL AND reserved_from<=now()
+    `, { replacements: { contNo }, transaction });
 
     // 2. Thu hồi toạ độ container_positions
     await sequelize.query(`
@@ -161,22 +168,13 @@ async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null)
       WHERE container_id IN (
         SELECT id FROM containers WHERE UPPER(TRIM(container_no)) = :contNo
       ) AND is_current = true
-    `, { replacements: { contNo } });
+    `, { replacements: { contNo }, transaction });
 
     // 3. Xoá vị trí giữ bãi persistent_yard_reservations
     await sequelize.query(`
       DELETE FROM persistent_yard_reservations
-      WHERE UPPER(TRIM(container_no)) = :contNo OR UPPER(TRIM(id)) = :contNo
-    `, { replacements: { contNo } });
-
-    // 4. Đánh dấu Completed trong yard_tasks (chưa xóa hẳn để Cổng Ra đối soát)
-    await sequelize.query(`
-      UPDATE yard_tasks
-      SET "Status" = 'Completed', "UpdatedAt" = NOW()
-      WHERE UPPER(TRIM("ContainerNo")) = :contNo
-        AND "IsDeleted" = false
-        AND lower("Status") NOT IN ('completed', 'cancelled', 'canceled')
-    `, { replacements: { contNo } });
+      WHERE UPPER(TRIM(container_no)) = :contNo AND status='occupied'
+    `, { replacements: { contNo }, transaction });
 
     // 5. Cập nhật ô bãi yard_slots -> empty
     if (slotCode) {
@@ -191,7 +189,9 @@ async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null)
           SET status = 'empty'
           WHERE block_id IN (SELECT id FROM yard_blocks WHERE code = :blk)
             AND bay = :bay AND row_no = :row AND tier = :tier
-        `, { replacements: { blk, bay, row, tier } });
+            AND NOT EXISTS(SELECT 1 FROM container_positions p WHERE p.slot_id=yard_slots.id AND p.is_current)
+            AND NOT EXISTS(SELECT 1 FROM yard_slot_reservations r WHERE r.slot_id=yard_slots.id AND r.reserved_to IS NULL)
+        `, { replacements: { blk, bay, row, tier }, transaction });
       }
     }
 
@@ -211,11 +211,12 @@ async function releaseYardSlotForGatedOutContainer(containerId, slotCode = null)
         SELECT 1 FROM container_positions cp2
         WHERE cp2.slot_id = yard_slots.id AND cp2.is_current = true
       )
-    `, { replacements: { contNo } });
+    `, { replacements: { contNo }, transaction });
 
     console.log(`[GateOutDelivery] Đã giải phóng hoàn toàn vị trí ô bãi cho container ${contNo}`);
   } catch (err) {
     console.error(`[GateOutDelivery] Lỗi giải phóng ô bãi cho ${contNo}:`, err.message);
+    throw err;
   }
 }
 
@@ -455,14 +456,30 @@ class GateOutDeliveryService {
       reason: yardReadyReason,
     };
 
-    // ── Phí đảo container (chiều xuất): phải thanh toán đủ trước khi ra cổng ──
-    const shiftingUnpaid = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
-    if (shiftingUnpaid.count > 0) {
-      const text = `Còn ${shiftingUnpaid.count} khoản phí đảo container chưa thanh toán (${shiftingUnpaid.amount.toLocaleString('vi-VN')} đ). Transport Company cần thanh toán đủ trước khi ra cổng.`;
-      checks.shiftingFeeValid = { pass: false, status: 'UNPAID', reason: text };
+    // ── Phí đảo container & Phí hư hỏng container (chiều xuất): phải thanh toán đủ trước khi ra cổng ──
+    const unpaidCharges = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
+    if (unpaidCharges.shiftingCount > 0) {
+      const text = `Còn ${unpaidCharges.shiftingCount} khoản phí đảo container chưa thanh toán (${unpaidCharges.shiftingAmount.toLocaleString('vi-VN')} đ). Transport Company cần thanh toán đủ trước khi ra cổng.`;
+      checks.shiftingFeeValid = { pass: false, status: 'UNPAID', reason: text, amount: unpaidCharges.shiftingAmount, count: unpaidCharges.shiftingCount, codes: unpaidCharges.shiftingCodes };
       failureReasons.push(`[Phí đảo container]: ${text}`);
     } else {
       checks.shiftingFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí đảo container chưa thanh toán.' };
+    }
+
+    if (unpaidCharges.damageCount > 0) {
+      const dmgText = `Còn ${unpaidCharges.damageCount} khoản phí hư hỏng container chưa thanh toán (${unpaidCharges.damageAmount.toLocaleString('vi-VN')} đ). Đã gửi yêu cầu thanh toán về Công ty vận tải; chỉ được xuất cổng sau khi thanh toán đủ.`;
+      checks.damageFeeValid = {
+        pass: false,
+        status: 'UNPAID',
+        reason: dmgText,
+        amount: unpaidCharges.damageAmount,
+        count: unpaidCharges.damageCount,
+        codes: unpaidCharges.damageCodes,
+        reasons: unpaidCharges.damageReasons,
+      };
+      failureReasons.push(`[Phí hư hỏng container]: ${dmgText}`);
+    } else {
+      checks.damageFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí hư hỏng container chưa thanh toán.' };
     }
 
     const eligible = failureReasons.length === 0;
@@ -532,7 +549,7 @@ class GateOutDeliveryService {
       throw err;
     }
 
-    await assertDriverHandedOver(yardReq.container_id);
+    await assertDriverHandedOver(yardReq.container_id, yardReq.booking_code);
 
     // Khóa bất biến: Không cho phép chỉnh sửa hoặc cấp lại phiếu e-EIR khi đã phát hành/in
     if (yardReq.flow_step >= 4 || yardReq.status === 'READY_FOR_GATE_OUT' || yardReq.status === 'COMPLETED') {
@@ -553,56 +570,11 @@ class GateOutDeliveryService {
     const finalDriver = driverName || yardReq.driver_name;
     const finalSeal = sealNumber || yardReq.seal_number;
     const finalCondition = hasDamage ? 'Phát hiện hư hỏng vỏ cont (Có biên bản hình ảnh đính kèm)' : (condition || yardReq.condition || 'Tốt (Không Hư Hỏng)');
-    const finalDepot = emptyReturnPlace || 'Depot Cảng Tiên Sa - Bãi Ngoại Quan';
-    const termSign = terminalSignatory || 'Trần Văn Hùng (Điều Độ Bãi Tiên Sa)';
-    const drivSign = driverSignatory || finalDriver || 'Tài xế giao nhận';
+    const finalDepot = emptyReturnPlace || null;
+    const termSign = terminalSignatory || null;
+    const drivSign = driverSignatory || finalDriver || null;
 
-    // Đảm bảo có container_visit_id hợp lệ
-    let visitId = null;
-    try {
-      const [existingVisits] = await sequelize.query(`
-        SELECT id FROM container_visits 
-        WHERE bl_booking_no = :bookingCode OR visit_reference LIKE :pattern
-        LIMIT 1
-      `, {
-        replacements: {
-          bookingCode: yardReq.booking_code || 'BK-DEFAULT',
-          pattern: `%${yardReq.container_id}%`,
-        },
-        type: sequelize.QueryTypes.SELECT,
-      });
-
-      if (existingVisits?.id) {
-        visitId = existingVisits.id;
-      } else {
-        const [anyVisit] = await sequelize.query(`SELECT id FROM container_visits LIMIT 1`, { type: sequelize.QueryTypes.SELECT });
-        if (anyVisit?.id) {
-          visitId = anyVisit.id;
-        } else {
-          visitId = 'bbf2e357-b18a-465d-a7e0-dc853661b3d7';
-        }
-      }
-    } catch (e) {
-      visitId = 'bbf2e357-b18a-465d-a7e0-dc853661b3d7';
-    }
-
-    // Lệnh giao hàng điện tử (e-D/O) thực tế của container, để in lên phiếu; không có thì để trống (UI hiện "—")
     let deliveryOrder = null;
-    try {
-      const [doRow] = await sequelize.query(`
-        SELECT do_number, valid_until, bl_number
-        FROM delivery_orders
-        WHERE containers::text ILIKE :pattern OR bl_number = :booking
-        ORDER BY (containers::text ILIKE :pattern) DESC, created_at DESC
-        LIMIT 1
-      `, {
-        replacements: { pattern: `%${yardReq.container_id}%`, booking: yardReq.booking_code || '' },
-        type: sequelize.QueryTypes.SELECT,
-      });
-      deliveryOrder = doRow || null;
-    } catch (e) {
-      console.warn('[EIR Issue] Không tra được e-D/O:', e.message);
-    }
 
     // 4. Lưu phiếu EIR vào bảng eir_transactions (Bất biến)
     const rawPayload = {
@@ -631,75 +603,50 @@ class GateOutDeliveryService {
       immutableRule: 'Phiếu giao nhận EIR điện tử có giá trị pháp lý, không được chỉnh sửa sau khi phát hành. Mọi bổ sung chỉ thực hiện qua phụ lục ghi chú.',
     };
 
-    const eirInsertQuery = `
-      INSERT INTO eir_transactions (
-        id, reference_no, container_visit_id, activity, eir_status,
-        terminal_code, terminal_name, customer_name, location_code,
-        gate_label, check_in_at, bl_booking_no, load_status,
-        container_type_description, cargo_type_description,
-        gross_weight_kg, sound_damage_code, remark, vessel_name,
-        transport_company_name, plate_number, empty_return_place,
-        terminal_signatory, transportation_signatory, raw_payload,
-        issued_at, created_at, updated_at
-      ) VALUES (
-        gen_random_uuid(), :refNo, :visitId, 'out', 'issued',
-        'TIEN_SA', 'CẢNG QUỐC TẾ TIÊN SA - ĐÀ NẴNG', :custName, :slot,
-        :gate, :checkInAt, :booking, 'full',
-        :contType, :cargoType,
-        26500.00, :damageCode, :remark, :vessel,
-        :transportComp, :plate, :emptyDepot,
-        :termSign, :drivSign, :rawPayload,
-        NOW(), NOW(), NOW()
-      ) RETURNING id, reference_no, issued_at
-    `;
-
-    let eirRecord = null;
-    try {
-      const [inserted] = await sequelize.query(eirInsertQuery, {
-        replacements: {
-          refNo: referenceNo,
-          visitId: visitId || 'bbf2e357-b18a-465d-a7e0-dc853661b3d7', // fallback valid uuid if visit table differs
-          custName: yardReq.carrier_name || 'Hapag-Lloyd',
-          slot: yardReq.yard_slot,
-          gate: yardReq.gate_name || 'Cổng A',
-          checkInAt: yardReq.created_at || now,
-          booking: yardReq.booking_code || 'BK-20260812-001',
-          contType: yardReq.container_type || '40FT HC',
-          cargoType: yardReq.cargo_type || 'Hàng Khô Thông Thường',
-          damageCode: hasDamage ? 'DAMAGED' : 'SOUND',
-          remark: remarks || (hasDamage ? 'Có hư hỏng vỏ ghi nhận trong biên bản EIR' : 'Vỏ container và chì niêm phong nguyên vẹn'),
-          vessel: yardReq.vessel_name || 'EVER GIVEN',
-          transportComp: yardReq.carrier_name || 'Công Ty Vận Tải Đối Tác',
-          plate: finalTruck,
-          emptyDepot: finalDepot,
-          termSign,
-          drivSign,
-          rawPayload: JSON.stringify(rawPayload),
-        },
-        type: sequelize.QueryTypes.INSERT,
-      });
-      eirRecord = inserted?.[0] || { reference_no: referenceNo, issued_at: now };
-    } catch (dbErr) {
-      console.error('[EIR Issue DB Error]', dbErr.message);
-      // Fallback object so business process continues even under DB variance
-      eirRecord = { reference_no: referenceNo, issued_at: now };
+    const persisted = await require('./persist-yard-eir').persistYardEir(yardReq, {
+      reference: referenceNo, truck: finalTruck, seal: finalSeal, condition: finalCondition,
+      hasDamage, remarks, depot: finalDepot, terminalSign: termSign, driverSign: drivSign,
+      userId, payload: rawPayload,
+    }, {
+      sequelize, verifyEdo: (number, options) => shippingLineService.verifyEdoForGateOut(number, options),
+    });
+    deliveryOrder = persisted.deliveryOrder;
+    Object.assign(rawPayload, persisted.payload);
+    // 5b. Nếu có hư hỏng vỏ container ghi nhận ngay tại bước Chuẩn bị xuất cổng -> tạo báo cáo hư hỏng & tính phí chiều xuất (chống trùng trong 2h)
+    let damageCharge = null;
+    if (hasDamage && yardReq.container_id) {
+      try {
+        const sc = require('./yard-shifting-charges');
+        const existingUnpaid = await sc.unpaidForContainer(yardReq.container_id);
+        if (existingUnpaid.damageCount === 0) {
+          const firstDmg = Array.isArray(damageDetails) && damageDetails[0] ? damageDetails[0] : {};
+          const rawSev = String(firstDmg.severity || '').toLowerCase();
+          const sevApi = rawSev.includes('nghiêm') || rawSev.includes('critical') ? 'CRITICAL'
+            : rawSev.includes('nặng') || rawSev.includes('high') || rawSev.includes('severe') ? 'HIGH'
+              : rawSev.includes('nhẹ') || rawSev.includes('low') || rawSev.includes('light') ? 'LOW'
+                : 'MEDIUM';
+          const desc = String(firstDmg.description || remarks || 'Hư hỏng vỏ container phát hiện tại bước chuẩn bị xuất cổng').trim();
+          const incReport = await require('./yard-incidents').createReport(
+            { id: userId || null, fullName: termSign },
+            {
+              type: 'Hư hỏng container: Kiểm tra xuất cổng',
+              severity: sevApi,
+              location: yardReq.yard_slot ? `Ô bãi ${yardReq.yard_slot}` : 'Khu vực chuẩn bị xuất cổng',
+              containerNo: yardReq.container_id,
+              description: desc.length >= 5 ? desc : 'Hư hỏng vỏ container phát hiện tại bước chuẩn bị xuất cổng',
+              photos: Array.isArray(damagePhotos) ? damagePhotos.slice(0, 6) : [],
+              details: {
+                kind: 'CONTAINER_DAMAGE',
+                damageType: 'Kiểm tra xuất cổng',
+              },
+            },
+          );
+          damageCharge = incReport?.damageCharge || null;
+        }
+      } catch (err) {
+        console.warn('[EIR Issue] Không tạo được báo cáo/phí hư hỏng tự động:', err.message);
+      }
     }
-
-    // 5. Cập nhật trạng thái yêu cầu bãi: READY_FOR_GATE_OUT & Giải phóng Slot
-    yardReq.flow_step = 4;
-    yardReq.status = 'READY_FOR_GATE_OUT';
-    yardReq.verified_container_id = true;
-    yardReq.verified_seal = true;
-    yardReq.verified_no_damage = !hasDamage;
-    yardReq.condition = finalCondition;
-    yardReq.seal_number = finalSeal;
-    yardReq.slot_status = 'Available'; // Giải phóng ô bãi
-    yardReq.released_at = now;
-    yardReq.loaded_at = now;
-    yardReq.verified_at = now;
-    yardReq.verified_by = userId || null;
-    yardReq.note = `Đã lập phiếu e-EIR ${referenceNo}. ${hasDamage ? 'Phát hiện hỏng vỏ: đã lưu ảnh hiện trường.' : 'Vỏ container tốt.'}`;
-    await yardReq.save();
 
     // 6. Phát sự kiện Realtime thông báo cho Cổng và Driver
     const formatted = {
@@ -713,7 +660,7 @@ class GateOutDeliveryService {
       damageDetails,
       damagePhotos,
       yardSlot: yardReq.yard_slot,
-      slotStatus: 'Available',
+      slotStatus: yardReq.slot_status,
       eirReferenceNo: referenceNo,
       issuedAt: now.toISOString(),
       gateName: yardReq.gate_name,
@@ -726,16 +673,24 @@ class GateOutDeliveryService {
 
     return {
       success: true,
-      message: `Đã đối soát thực địa và phát hành thành công phiếu giao nhận e-EIR: ${referenceNo}. Slot bãi đã được giải phóng.`,
+      damageCharge,
+      message: damageCharge
+        ? `Đã phát hành e-EIR ${referenceNo} và tự động tính phí hư hỏng (${Number(damageCharge.amount).toLocaleString('vi-VN')} đ) gửi Công ty vận tải thanh toán trước khi xuất cổng.`
+        : `Đã đối soát thực địa và phát hành thành công phiếu giao nhận e-EIR: ${referenceNo}. Chờ hoàn tất giao nhận tại bãi và kiểm soát cổng ra.`,
       eir: {
+        id: persisted.receipt.id,
         referenceNo,
         title: 'PHIẾU GIAO NHẬN CONTAINER ĐIỆN TỬ (e-EIR) - HƯỚNG RA',
         activity: 'out',
-        activityLabel: 'Giao container ra cổng (Gate Out)',
+        activityLabel: 'Kiểm tra giao nhận tại bãi — chờ Gate Out thực tế',
         eirStatus: 'ISSUED',
         containerId: yardReq.container_id,
         containerType: yardReq.container_type,
         cargoType: yardReq.cargo_type,
+        grossWeightKg: rawPayload.grossWeightKg,
+        blNumber: rawPayload.blNumber,
+        passageConfirmed: false,
+        checkOutAt: null,
         truckPlate: finalTruck,
         driverName: finalDriver,
         driverPhone: yardReq.driver_phone || null,
@@ -794,35 +749,29 @@ class GateOutDeliveryService {
       throw err;
     }
 
-    await assertDriverHandedOver(yardReq.container_id);
+    await assertDriverHandedOver(yardReq.container_id, yardReq.booking_code);
 
     // 2. NGOẠI LỆ PHÚT CHÓT: Bị giữ phút chót (nhận được EDoHeld hoặc EDoCancelled)
     // Hạ container lại đúng vị trí, hủy giao, thông báo
     const targetCont = yardReq.container_id;
 
-    // Phí đảo container chiều xuất phải thanh toán đủ mới cho ra cổng
-    const shiftingUnpaid = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
-    if (shiftingUnpaid.count > 0) {
-      const err = new Error(`Container ${targetCont} còn ${shiftingUnpaid.count} khoản phí đảo container chưa thanh toán (${shiftingUnpaid.amount.toLocaleString('vi-VN')} đ). Chưa cho ra cổng.`);
+    // Phí hư hỏng & phí đảo container chiều xuất phải thanh toán đủ mới cho ra cổng
+    const unpaidCharges = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
+    if (unpaidCharges.damageCount > 0) {
+      const err = new Error(`Container ${targetCont} còn ${unpaidCharges.damageCount} khoản phí hư hỏng container chưa thanh toán (${unpaidCharges.damageAmount.toLocaleString('vi-VN')} đ). Công ty vận tải cần thanh toán xong mới được cho xuất cổng.`);
+      err.statusCode = 409;
+      err.code = 'DAMAGE_FEE_UNPAID';
+      throw err;
+    }
+    if (unpaidCharges.shiftingCount > 0) {
+      const err = new Error(`Container ${targetCont} còn ${unpaidCharges.shiftingCount} khoản phí đảo container chưa thanh toán (${unpaidCharges.shiftingAmount.toLocaleString('vi-VN')} đ). Chưa cho ra cổng.`);
       err.statusCode = 409;
       err.code = 'SHIFTING_FEE_UNPAID';
       throw err;
     }
 
-    let isHeld = Boolean(simulateHeld);
+    const isHeld = Boolean(simulateHeld);
     let heldReason = 'Lệnh giao hàng e-D/O bị tạm giữ phút chót (EDoHeld).';
-
-    if (!isHeld) {
-      try {
-        const edoCheck = await shippingLineService.verifyEdoForGateOut(targetCont);
-        if (edoCheck.status === 'EDO_HELD' || edoCheck.status === 'EDO_CANCELLED') {
-          isHeld = true;
-          heldReason = edoCheck.reason || 'Lệnh giao hàng e-D/O bị tạm giữ / hủy bỏ phút chót.';
-        }
-      } catch (e) {
-        // Tiếp tục nếu không có kết nối kiểm tra
-      }
-    }
 
     if (isHeld) {
       // HỦY GIAO & PHỤC HỒI Ô BÃI
@@ -843,135 +792,13 @@ class GateOutDeliveryService {
       };
     }
 
-    // 3. GHI NHẬN GIỜ RA CỔNG & KẾT THÚC TÍNH LƯU BÃI
-    const now = new Date();
-    const entryTime = yardReq.created_at ? new Date(yardReq.created_at) : new Date(Date.now() - 3 * 24 * 3600 * 1000);
-    const storageDurationMs = Math.max(0, now.getTime() - entryTime.getTime());
-    const storageDays = Math.max(1, Math.ceil(storageDurationMs / (24 * 3600 * 1000)));
-
-    // Chốt cước phí lưu bãi: 3 ngày đầu miễn phí, từ ngày thứ 4 tính 120.000 VNĐ/ngày
-    const freeDays = 3;
-    const chargeableDays = Math.max(0, storageDays - freeDays);
-    const ratePerDay = 120000;
-    const storageFee = chargeableDays * ratePerDay;
-
-    // Cập nhật check_out_at trong eir_transactions
-    if (eirReferenceNo) {
-      try {
-        await sequelize.query(`
-          UPDATE eir_transactions 
-          SET check_out_at = NOW(), updated_at = NOW()
-          WHERE reference_no = :refNo
-        `, { replacements: { refNo: eirReferenceNo } });
-      } catch (err) {
-        console.warn('[Confirm Gate Out] eir update check_out_at:', err.message);
-      }
-    }
-
-    // Chiều xuất (dropoff): container ở lại bãi, chỉ xe rỗng ra cổng nên không được giải phóng ô bãi.
-    const [bkTypeRow] = await sequelize.query(
-      `SELECT b.booking_type::text AS booking_type FROM bookings b WHERE b.booking_code = :code LIMIT 1`,
-      { replacements: { code: yardReq.booking_code || '' }, type: sequelize.QueryTypes.SELECT }
-    ).catch(() => [null]);
-    const isDropoff = bkTypeRow?.booking_type === 'dropoff';
-
-    // 4. CHUYỂN TRẠNG THÁI BÃI HOÀN TẤT -> TÀI XẾ DI CHUYỂN ĐẾN CỔNG RA (CHƯA HOÀN THÀNH CHUYẾN)
-    yardReq.status = 'COMPLETED';
-    yardReq.flow_step = 5;
-    yardReq.slot_status = isDropoff ? 'Occupied' : 'Available';
-    yardReq.released_at = now;
-    yardReq.note = `Bãi đã xác nhận hoàn tất giao nhận lúc ${now.toLocaleTimeString('vi-VN')}. Xe di chuyển đến ${gateName} để kiểm soát xuất cổng.`;
-    await yardReq.save();
-
-    // 4.1. Nếu là booking chiều nhập (pickup — cont cẩu lên xe mang ra cổng), giải phóng ô bãi trên sơ đồ 2D.
-    //      Nếu là chiều xuất (dropoff — cont vừa hạ xuống bãi, xe rỗng đi ra), giữ nguyên vị trí cont trong bãi.
-    if (!isDropoff) {
-      await releaseYardSlotForGatedOutContainer(yardReq.container_id, yardReq.yard_slot);
-    }
-
-    // 4.2. ĐỒNG BỘ CHUYẾN TÀI XẾ -> 'Container Delivered' (đến cổng ra GATE-02, KHÔNG tự nhảy sang Completed)
-    await syncReadyForGateOut(yardReq.container_id, gateId, userId, eirReferenceNo);
-
-    // 5. PHÁT SỰ KIỆN REALTIME: ContainerGatedOut
-    const gatedOutPayload = {
-      id: yardReq.id,
-      requestId: yardReq.id,
-      containerId: yardReq.container_id,
-      containerType: yardReq.container_type,
-      truckPlate: yardReq.truck_plate,
-      driverName: yardReq.driver_name,
-      driverId: yardReq.driver_id,
-      bookingCode: yardReq.booking_code,
-      carrierName: yardReq.carrier_name,
-      eirReferenceNo: eirReferenceNo || 'EIR-OUT-COMPLETED',
-      gateId,
-      gateName,
-      gatedOutAt: now.toISOString(),
-      storageDays,
-      chargeableDays,
-      storageFee,
-      emptyReturnDepot: 'Depot Tiên Sa - Bãi Ngoại Quan',
-      detentionFreeDays: 3,
-      status: 'HOÀN THÀNH',
-      statusCode: 'COMPLETED',
-      flowStep: 5,
-      flow_step: 5,
-    };
-
-    emitContainerGatedOut(gatedOutPayload);
-    emitYardFlowStepUpdated(gatedOutPayload);
-
-    // 6. XUẤT HÓA ĐƠN & NHẮC TRẢ VỎ VỀ DEPOT CHỈ ĐỊNH
-    const invoiceNo = `INV-OUT-${formatDate(now)}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-    const invoice = {
-      invoiceNo,
-      issuedAt: now.toISOString(),
-      payer: yardReq.carrier_name || 'Công Ty Vận Tải Khách Hàng',
-      containerId: yardReq.container_id,
-      storageDays,
-      chargeableDays,
-      storageFee,
-      gateSecurityFee: 70000,
-      vat: Math.round((storageFee + 70000) * 0.08),
-      totalAmount: storageFee + 70000 + Math.round((storageFee + 70000) * 0.08),
-      paymentStatus: 'PAID',
-    };
-
-    const emptyReturnReminder = {
-      depotName: 'Depot Tiên Sa - Bãi Ngoại Quan',
-      address: 'Số 01 Yết Kiêu, Phường Thọ Quang, Quận Sơn Trà, TP. Đà Nẵng',
-      contactPhone: '0236.3822567',
-      detentionFreeDays: 3,
-      returnDeadline: new Date(now.getTime() + 3 * 24 * 3600 * 1000).toLocaleDateString('vi-VN'),
-      notice: 'Quý khách vui lòng giao trả vỏ container rỗng về đúng Depot được chỉ định trước hạn để tránh phát sinh phí Detention vượt hạn.',
-    };
-
-    return {
-      success: true,
-      message: `Đã xác nhận hoàn tất tại bãi cho container ${yardReq.container_id}! Tài xế đã được chuyển sang trạng thái di chuyển đến ${gateName} để qua cổng ra.`,
-      data: {
-        isDropoff,
-        containerStaysInYard: isDropoff,
-        containerId: yardReq.container_id,
-        truckPlate: yardReq.truck_plate,
-        driverName: yardReq.driver_name,
-        gateName,
-        gatedOutAt: now.toISOString(),
-        status: 'COMPLETED',
-        eirReferenceNo: eirReferenceNo || 'EIR-OUT-COMPLETED',
-        storageCalculation: {
-          entryTime: entryTime.toISOString(),
-          exitTime: now.toISOString(),
-          totalDays: storageDays,
-          freeDays,
-          chargeableDays,
-          feeVnd: storageFee,
-        },
-        invoice,
-        emptyReturnReminder,
-        yardRequest: yardReq.toJSON(),
-      },
-    };
+    return require('./prepare-yard-exit').prepareYardExit(yardReq, {
+      gateId, gateName, userId, eirReferenceNo,
+    }, {
+      sequelize, syncReadyForGateOut, releaseYardSlotForGatedOutContainer,
+      verifyEdo: (number, options) => shippingLineService.verifyEdoForGateOut(number, options),
+      emitYardFlowStepUpdated,
+    });
   }
 
   /**
@@ -1058,4 +885,5 @@ class GateOutDeliveryService {
 const service = new GateOutDeliveryService();
 service.syncReadyForGateOut = syncReadyForGateOut;
 service.syncCoreGateOut = syncReadyForGateOut;
+service.releaseYardSlotForGatedOutContainer = releaseYardSlotForGatedOutContainer;
 module.exports = service;

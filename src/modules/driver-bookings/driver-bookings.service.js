@@ -27,6 +27,17 @@ const BOOKING_FIELDS = `SELECT b.id, b.booking_code AS "bookingCode", b.booking_
   b.appointment_start AS "appointmentStart", b.appointment_end AS "appointmentEnd",
   b.approved_at AS "approvedAt", b.rejected_reason AS "rejectedReason", b.description,
   b.created_at AS "createdAt", b.gate_type AS "gateType",
+  CASE WHEN b.status::text IN ('approved','ready') THEN pickup_yard_block_reason(b.id) END AS "pickupBlockReason",
+  EXISTS(SELECT 1 FROM bookings other WHERE other.id<>b.id
+    AND (other.driver_id=b.driver_id OR (b.truck_id IS NOT NULL AND other.truck_id=b.truck_id))
+    AND ((other.status::text IN ('approved','ready') AND EXISTS(SELECT 1 FROM booking_dispatch_state s
+      WHERE s.booking_id=other.id AND s.status IN ('called','acknowledged')))
+      OR EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=other.id AND g.gate_type='gate_in' AND g.status='completed'
+        AND NOT EXISTS(SELECT 1 FROM audit_logs a WHERE a.target_id=other.id AND a.action='MANUAL_COMPLETE_FLOW')
+        AND NOT EXISTS(SELECT 1 FROM gate_transactions x WHERE x.booking_id=other.id AND x.gate_type='gate_out'
+          AND x.status='completed' AND x.checked_at>=g.checked_at)))) AS "fleetBusy",
+  (SELECT reason FROM booking_admission_blocks blocked WHERE blocked.booking_id=b.id
+    AND blocked.dispatch_version=ds.version AND blocked.checked_at>now()-interval '15 seconds') AS "admissionBlockReason",
   (SELECT jsonb_build_object('id',e.id,'status',CASE WHEN e.status IN ('pending_ack','active') AND e.valid_until<=now() THEN 'expired' ELSE e.status END,
     'validFrom',e.valid_from,'validUntil',e.valid_until,'vehiclePlate',e.vehicle_plate,
     'issuedAt',e.issued_at,'revokedAt',CASE WHEN e.status='revoked' THEN (
@@ -70,13 +81,14 @@ async function getFeed(userId) {
       JOIN bookings b ON b.id=n.booking_id JOIN drivers d ON d.id=b.driver_id AND d.user_id=n.user_id
       WHERE n.user_id=:userId AND NOT n.is_read`, { userId }),
   ]);
-  return { profile, bookings: bookings.map(b => decorate(b)), notifications, unreadCount: counts[0].count, serverTime: new Date().toISOString() };
+  const yard = await require('../booking-dispatch/yard-admission').snapshot();
+  return { profile, bookings: bookings.map(b => decorate(b, new Date(), yard)), notifications, unreadCount: counts[0].count, serverTime: new Date().toISOString() };
 }
 
 async function getBooking(userId, id) {
   const rows = await read(`${BOOKING_SELECT} AND b.id=:id`, { userId, id });
   if (!rows[0]) throw fail(404, 'Không tìm thấy booking được giao cho tài xế này.');
-  return decorate(rows[0]);
+  return decorate(rows[0], new Date(), await require('../booking-dispatch/yard-admission').snapshot());
 }
 
 async function markRead(userId, id) {
