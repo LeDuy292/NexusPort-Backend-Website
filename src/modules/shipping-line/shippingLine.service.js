@@ -1899,6 +1899,6 @@ class ShippingLineService {
 // Chuyến tàu, manifest, cut-off và SI được lưu trong DB: xem shippingLine.state.js
 // These methods use repository rows only. Hydrating the unrelated document
 // arrays would acquire another connection while the caller holds a transaction.
-module.exports = wrapService(new ShippingLineService(), { skip: ['checkEdoEligibility', 'issueEdo', 'verifyEdoForGateOut'] });
+module.exports = wrapService(new ShippingLineService(), { skip: ['checkEdoEligibility', 'issueEdo'] });
 module.exports.validateContainerNumberISO = validateContainerNumberISO;
 

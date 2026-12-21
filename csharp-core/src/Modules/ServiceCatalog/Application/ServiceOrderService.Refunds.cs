@@ -222,13 +222,18 @@ public sealed partial class ServiceOrderService
                 WHERE id = ANY(string_to_array(@p0, ',')::uuid[])
                 """, ct, bookingIdsCsv);
 
-            // 3. Thu hồi lệnh vào cổng (gate_entry_orders) chưa sử dụng
+            // 3. Thu hồi lệnh vào cổng (gate_entry_orders) chưa sử dụng & dọn trạng thái điều phối cũ
             await Exec("""
                 UPDATE gate_entry_orders
                 SET status = 'cancelled'
                 WHERE booking_id = ANY(string_to_array(@p0, ',')::uuid[])
                   AND consumed_at IS NULL
                   AND lower(COALESCE(status::text, '')) NOT IN ('cancelled', 'canceled', 'revoked', 'consumed')
+                """, ct, bookingIdsCsv);
+
+            await Exec("""
+                DELETE FROM booking_dispatch_state
+                WHERE booking_id = ANY(string_to_array(@p0, ',')::uuid[])
                 """, ct, bookingIdsCsv);
         }
 
@@ -241,6 +246,23 @@ public sealed partial class ServiceOrderService
             WHERE upper(container_no) = ANY(string_to_array(@p0, ','))
               AND gate_in_at IS NULL
               AND lower(COALESCE(status::text, '')) NOT IN ('cancelled', 'canceled', 'completed')
+            """, ct, containerCsv);
+
+        // 4b. Trả lại trạng thái container trên eBooking (export_booking_containers) & containers về trạng thái sẵn sàng để booking lại hợp lệ
+        await Exec("""
+            UPDATE export_booking_containers
+            SET status = 'Expected',
+                active = true
+            WHERE upper(container_no) = ANY(string_to_array(@p0, ','))
+              AND loaded_at IS NULL
+              AND status NOT IN ('Excluded', 'Rolled')
+            """, ct, containerCsv);
+
+        await Exec("""
+            UPDATE containers
+            SET status = 'expected'
+            WHERE upper(container_no) = ANY(string_to_array(@p0, ','))
+              AND status::text = 'reserved'
             """, ct, containerCsv);
 
         // 5. Giải phóng trạng thái Tài xế (drivers) nếu không còn chuyến/lịch hoạt động nào khác
