@@ -370,9 +370,12 @@ class ShippingLineService {
 
     const current = voyages[idx];
 
-    // Trạng thái chuyến tàu (cập cảng, làm hàng, rời cảng…) do Hãng tàu cập nhật; Dispatcher chỉ được xem.
-    if (role === 'Dispatcher' && payload.status && payload.status !== current.status) {
-      throw new Error('Trạng thái chuyến tàu do Hãng tàu cập nhật, Dispatcher chỉ được xem.');
+    // Trạng thái chuyến tàu (cập cảng, làm hàng, rời cảng…) do Điều độ viên (Dispatcher) xác nhận và tự động đồng bộ sang Hãng tàu.
+    const isShippingLineRole = role && ['Shipping Line', 'ShippingLine', 'SHIPPING_LINE'].includes(role);
+    if (isShippingLineRole && payload.status && payload.status !== current.status) {
+      const err = new Error('Trạng thái chuyến tàu do Điều độ viên (Dispatcher) xác nhận; Hãng tàu chỉ xem trạng thái tự động cập nhật.');
+      err.statusCode = 403;
+      throw err;
     }
 
     // Ghi nhận lịch sử nếu thay đổi Cut-off
