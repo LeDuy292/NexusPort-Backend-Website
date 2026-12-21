@@ -1604,9 +1604,17 @@ CREATE FUNCTION public.yard_reservation_slot(p_container_no text) RETURNS TABLE(
   FROM persistent_yard_reservations r
   JOIN yard_blocks b ON upper(b.code) = upper(r.block_code)
   JOIN yard_slots s ON s.block_id = b.id AND s.row_no = r.row_no AND s.tier = r.tier
-    AND r.bay >= s.module_start AND r.bay < s.module_start + COALESCE(s.module_span, 1)
+    AND (
+      s.bay = r.bay
+      OR (
+        r.bay % 2 = 1
+        AND s.bay % 2 = 0
+        AND ((r.bay + 1) / 2) >= s.module_start
+        AND ((r.bay + 1) / 2) < s.module_start + COALESCE(s.module_span, 1)
+      )
+    )
   WHERE upper(r.container_no) = upper(p_container_no) AND r.status IN ('reserved', 'occupied')
-  ORDER BY r.updated_at DESC LIMIT 1
+  ORDER BY (s.bay = r.bay) DESC, r.updated_at DESC LIMIT 1
 $$;
 
 

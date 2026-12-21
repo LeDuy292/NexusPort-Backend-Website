@@ -4,7 +4,6 @@ const { QueryTypes } = require('sequelize');
 const { sequelize } = require('../../config/database');
 const admission = require('../booking-dispatch/yard-admission');
 const { fail } = require('../booking-dispatch/dispatch.policy');
-const { requirePickupReady } = require('../booking-dispatch/pickup-readiness');
 
 const read = (sql, replacements, transaction) => sequelize.query(sql, {
   replacements, transaction, type: QueryTypes.SELECT, logging: false,
@@ -103,9 +102,6 @@ async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = 
       throw fail('Có nhiều booking khớp biển số. Cần điều độ xác định đúng chuyến.');
     }
     if (booking.held || booking.not_ready) throw fail('Chuyến đang chờ điều độ hoặc chưa sẵn sàng.');
-    // GateOut on a pickup booking describes the cargo operation. Its empty
-    // truck must first enter through GATE-01 on the same business booking.
-    await requirePickupReady(booking.id, transaction);
     if (booking.order_id) {
       return { bookingCode: booking.booking_code, orderId: booking.order_id, validUntil: booking.valid_until, source: booking.source };
     }
