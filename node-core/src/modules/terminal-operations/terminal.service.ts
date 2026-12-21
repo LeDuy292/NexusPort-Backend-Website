@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'util';
 import { PoolClient } from 'pg';
 import { getClient } from '../../infrastructure/database/db';
 import { ConflictError, NotFoundError, ValidationError } from '../../shared/errors/app-error';
-import { buildCalls, Document, overview, Snapshot } from './terminal.model';
+import { berthAvailability, buildCalls, Document, overview, Snapshot } from './terminal.model';
 
 export type TerminalAction = { requestId: string; callKey: string; expectedVersion: number; action: 'arrive'|'load'|'exclude'|'depart'; containerIds: string[]; reason: string };
 export class TerminalOperationsService {
@@ -78,6 +78,11 @@ export class TerminalOperationsService {
     const client = await this.connect();
     try {
       await client.query('BEGIN');
+      // One shared lock protects capacity across different calls, including
+      // simultaneous arrivals and a departure freeing the final occupied berth.
+      if (input.action === 'arrive' || input.action === 'depart') {
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['terminal-berth-capacity']);
+      }
       // All dispatcher actions for a call are serialized. Replays are checked before stale versions.
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['terminal-call:' + input.callKey]);
       const replay = (await client.query('SELECT actor_id,payload,result FROM terminal_vessel_events WHERE request_id=$1', [input.requestId])).rows[0];
@@ -102,6 +107,8 @@ export class TerminalOperationsService {
       if (call.departed) throw new ConflictError('Tàu đã rời cảng; không thể sửa tác nghiệp.');
       if (input.action === 'arrive') {
         if (call.arrived) throw new ConflictError('Tàu đã được ghi nhận cập cảng.');
+        const berths = berthAvailability(buildCalls(await this.snapshot(client, true)));
+        if (!berths.available) throw new ConflictError('Đã đủ 5 tàu tại bến. Cần hoàn tất xử lý và xác nhận một tàu rời cảng trước khi đón tàu tiếp theo.');
         await client.query('UPDATE terminal_vessel_calls SET arrived_at=now(),arrived_by=$2 WHERE call_key=$1', [call.key, actor]);
         await this.syncVoyage(client, call, 'BERTHED', 'ata');
       } else {

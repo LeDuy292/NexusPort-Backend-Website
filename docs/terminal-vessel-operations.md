@@ -69,10 +69,21 @@ The original `/dispatcher/yard-discharge` remains reachable. Its component keeps
 its tally, putdown, allocation and override workflows. Scoped details reuse the
 overview's import list and refresh only those manifest IDs in parallel. They
 never fall back to every vessel and do not fetch the global yard-task list.
-Import/export manifest IDs are separate; an export-only call opens its loading
-page. Submitted manifests remain available after archival, and loaded inactive
-export rows remain visible after departure. Overdue export calls stay on the
-operations board until actual departure.
+Import/export manifest IDs are separate. An export-only call stays on its
+arrival page for explicit arrival confirmation and links to loading. An
+import-only call appears in departures after arrival and completed discharge,
+even without an ETD or export booking; its loading page offers manual departure
+confirmation instead of an empty export table. Submitted manifests remain
+available after archival, and loaded inactive export rows remain visible after
+departure. All unfinished calls carry forward until actual departure. Arrival
+cards fall back to terminal ETD when local ETA is absent; export destination ETA
+remains excluded. Planned schedules are retained.
+
+At most five calls can be berthed at once, across all operating dates. A shared
+transaction advisory lock serializes arrival/departure capacity changes across
+different calls. Finishing cargo alone does not release a berth: an explicit
+departure confirmation is required. The overview reports current global berth
+occupancy even when viewing a historical date.
 
 Each vessel list shows five calls per page. Both cargo lists show ten containers
 per page. Export selection survives pagination, while select-all operates on the

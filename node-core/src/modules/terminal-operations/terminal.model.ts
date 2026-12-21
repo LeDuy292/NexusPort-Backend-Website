@@ -1,6 +1,12 @@
 // Projection of the existing voyage/manifest/export sources. No equipment or yard state is invented.
 export type Document = Record<string, any>;
 export type Snapshot = { voyages: Document[]; documents: Document[]; manifests: Document[]; containers: Document[]; states: Document[] };
+export const BERTH_CAPACITY = 5;
+export const importsComplete = (call: Document): boolean => call.imports.every((c: Document) => ['IN_YARD','GATED_OUT','DELIVERED'].includes(c.dischargeStatus));
+export const berthAvailability = (calls: Document[]) => {
+  const occupied = calls.filter(c => c.arrived && !c.departed).length;
+  return { capacity: BERTH_CAPACITY, occupied, available: Math.max(0, BERTH_CAPACITY - occupied) };
+};
 const norm = (value: unknown) => String(value || '').trim().toUpperCase().replace(/\s+/g, ' ');
 const identity = (vessel: unknown, voyage: unknown) => `${norm(vessel)}|${norm(voyage)}`;
 export function instant(value: any): string | null {
@@ -92,7 +98,7 @@ export function buildCalls(data: Snapshot): Document[] {
     call.arrived = arrived; call.departed = departed;
     call.exports = call.exports.map((c: Document) => ({ ...c, blockedReason: readiness(c, arrived, departed),
       loadingStatus: c.status === 'Loaded' ? (departed ? 'DEPARTED' : 'LOADED') : ['Excluded','Rolled'].includes(c.status) ? 'EXCLUDED' : readiness(c, arrived, departed) ? 'BLOCKED' : 'READY' }));
-    call.counts = { imports: call.imports.length, inYard: call.imports.filter((c: Document) => c.dischargeStatus === 'IN_YARD').length,
+    call.counts = { imports: call.imports.length, inYard: call.imports.filter((c: Document) => ['IN_YARD','GATED_OUT','DELIVERED'].includes(c.dischargeStatus)).length,
       allocated: call.imports.filter((c: Document) => c.reservedSlot || c.yardSlot || c.allocatedSlot).length,
       exports: call.exports.length, loaded: call.exports.filter((c: Document) => c.status === 'Loaded').length,
       excluded: call.exports.filter((c: Document) => ['Excluded','Rolled'].includes(c.status)).length,
@@ -102,16 +108,21 @@ export function buildCalls(data: Snapshot): Document[] {
   });
 }
 export function overview(calls: Document[], date: string) {
-  const arrivals = calls.filter(c => vnDay(c.eta) === date || vnDay(c.arrivedAt) === date);
-  // Keep overdue export work on the operations board until the vessel actually
-  // departs. Completion changes status; it never removes the cargo manifest.
+  // ETD is a fallback operating day, never the export destination ETA.
+  const onBoard = (c: Document, planned: any, actual: any) => {
+    const plannedDay = vnDay(planned), actualDay = vnDay(actual);
+    const startedDay = vnDay(c.arrivedAt) || vnDay(c.eta || c.etd);
+    return plannedDay === date || actualDay === date ||
+      (!c.departed && ((startedDay && startedDay <= date) || (c.arrived && !startedDay)));
+  };
+  const arrivals = calls.filter(c => onBoard(c, c.eta || c.etd, c.arrivedAt));
   const departures = calls.filter(c => {
-    const arrivalDay = vnDay(c.arrivedAt || c.eta), departureDay = vnDay(c.etd);
-    return departureDay === date || vnDay(c.departedAt) === date ||
-      (!c.departed && c.arrived && c.counts.exports > 0 && arrivalDay && arrivalDay <= date && (!departureDay || departureDay < date));
+    // An import-only call still needs an explicit departure after discharge.
+    if (c.counts.imports > 0 && c.counts.exports === 0 && !c.departed && !(c.arrived && importsComplete(c))) return false;
+    return onBoard(c, c.etd || c.eta || c.arrivedAt, c.departedAt);
   });
   const sum = (list: Document[], field: string) => list.reduce((n, c) => n + c.counts[field], 0);
-  return { date, arrivals, departures, unscheduled: calls.filter(c => !c.eta && !c.etd && !c.departed),
+  return { date, berths: berthAvailability(calls), arrivals, departures, unscheduled: calls.filter(c => !c.eta && !c.etd && !c.arrived && !c.departed),
     totals: { arrivals: arrivals.length, arrived: arrivals.filter(c => c.arrived).length, departures: departures.length, departed: departures.filter(c => c.departed).length,
       imports: sum(arrivals, 'imports'), inYard: sum(arrivals, 'inYard'), allocated: sum(arrivals, 'allocated'), exports: sum(departures, 'exports'), loaded: sum(departures, 'loaded'), excluded: sum(departures, 'excluded') } };
 }
