@@ -36,3 +36,36 @@ public sealed record ServiceRefundPayOsSyncInput
     public long OrderCode { get; init; }
     public string? AdminNote { get; init; }
 }
+
+public sealed record ServiceCustomsScanInput
+{
+    public string? DocumentFileUrl { get; init; }
+    public string? DocumentFileName { get; init; }
+    public string? DocumentType { get; init; }
+    public string? FileBase64 { get; init; }
+}
+
+public sealed record ServiceCustomsApproveInput
+{
+    public string? DeclarationNumber { get; init; }
+    public string? CustomsChannel { get; init; }
+    public string? ClearanceStatus { get; init; }
+    public string? TaxCode { get; init; }
+    public string? DispatcherNote { get; init; }
+}
+
+public sealed record ServiceCustomsRejectInput
+{
+    public string Reason { get; init; } = "";
+    public string? DispatcherNote { get; init; }
+}
+
+public sealed record ServiceCustomsResubmitInput
+{
+    public string DocumentFileName { get; init; } = "";
+    public string DocumentFileUrl { get; init; } = "";
+    public string? ContentType { get; init; }
+    public long? FileSizeBytes { get; init; }
+    public string? FileBase64 { get; init; }
+    public string? Note { get; init; }
+}
