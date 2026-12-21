@@ -163,7 +163,11 @@ export class TerminalOperationsService {
     if (removed.rowCount !== selected.length) throw new ConflictError('Vị trí container đã thay đổi. Tải lại trước khi xác nhận.');
       await client.query(`DELETE FROM persistent_yard_reservations r USING yard_slots s,yard_blocks b
         WHERE s.id=ANY($1::uuid[]) AND upper(r.container_no)=ANY($2::text[]) AND b.id=s.block_id AND upper(r.block_code)=upper(b.code)
-        AND r.row_no=s.row_no AND r.tier=s.tier AND r.bay>=s.module_start AND r.bay<s.module_start+COALESCE(s.module_span,1)
+        AND r.row_no=s.row_no AND r.tier=s.tier
+        AND (
+          r.bay=s.bay
+          OR (r.bay%2=1 AND s.bay%2=0 AND ((r.bay+1)/2)>=s.module_start AND ((r.bay+1)/2)<s.module_start+COALESCE(s.module_span,1))
+        )
         AND EXISTS(SELECT 1 FROM unnest($1::uuid[],$2::text[]) AS pair(slot_id,container_no) WHERE pair.slot_id=s.id AND pair.container_no=upper(r.container_no))`, [slots,numbers]);
     await client.query(`UPDATE yard_slot_reservations r SET reserved_to=now() FROM unnest($1::uuid[],$2::uuid[]) AS pair(container_id,slot_id)
       WHERE r.container_id=pair.container_id AND r.slot_id=pair.slot_id AND r.reserved_from<=now() AND (r.reserved_to IS NULL OR r.reserved_to>now())`, [containers,slots]);
