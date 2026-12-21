@@ -395,8 +395,18 @@ async function syncManifestGateBookings() {
             sourceManifestNumber: rawGb.sourceManifestNumber || manifest.manifestNumber };
           const contNo = String(gb?.containerId || gb?.containerNumber || '').trim().toUpperCase();
           const dir = (String(gb?.direction || '').toUpperCase() === 'IMPORT' || gb?.operation === 'Pickup') ? 'IMPORT' : 'EXPORT';
+          if (contNo) {
+            syncedContainerKeys.add(`${dir}:${contNo}`);
+            syncedContainerKeys.add(contNo);
+          }
 
-          const matchedEport = matchRegistration(gb, allActiveTrips);
+          // Container có nhiều đơn mở: ưu tiên đơn mới nhất (activeByKey giữ đơn cập nhật gần nhất),
+          // đơn cũ gắn sẵn trong booking chỉ dùng khi không còn đơn mới nào cho container này.
+          const matchedEport =
+            (contNo && activeByKey.get(`${dir}:${contNo}`)) ||
+            (contNo && activeByKey.get(contNo)) ||
+            (gb?.eportOrderId && contNo && activeByOrderCont.get(`${gb.eportOrderId}:${contNo}`)) ||
+            null;
 
           if (matchedEport) {
             gb = {
