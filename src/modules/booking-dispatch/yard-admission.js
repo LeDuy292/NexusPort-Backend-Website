@@ -108,6 +108,26 @@ async function assignDestination(bookingId, transaction) {
     RETURNING id`, { bookingId, location: point.location }, transaction);
   return true;
 }
+async function recordBlock(bookingId, version, reason) {
+  // Do not silently swallow a business rejection: both clients display this
+  // diagnostic while dispatch state/version and physical events stay intact.
+  const changes = await read(`WITH previous AS MATERIALIZED (
+    SELECT reason,dispatch_version FROM booking_admission_blocks WHERE booking_id=:bookingId
+  ), saved AS (INSERT INTO booking_admission_blocks(booking_id,dispatch_version,reason,checked_at)
+    SELECT booking_id,version,:reason,now() FROM booking_dispatch_state
+    WHERE booking_id=:bookingId AND version=:version AND status='ready'
+    ON CONFLICT(booking_id) DO UPDATE SET dispatch_version=EXCLUDED.dispatch_version,
+      reason=EXCLUDED.reason,checked_at=EXCLUDED.checked_at RETURNING booking_id)
+    SELECT d.user_id FROM saved JOIN bookings b ON b.id=saved.booking_id JOIN drivers d ON d.id=b.driver_id
+    WHERE NOT EXISTS(SELECT 1 FROM previous WHERE reason=:reason AND dispatch_version=:version)`,
+  { bookingId, version, reason });
+  if (changes.length) {
+    const { emitToDispatchers, emitToDriver } = require('../../config/socket');
+    const event = { bookingId, kind: 'admission_blocked' };
+    emitToDispatchers('booking:dispatch_updated', event);
+    for (const change of changes) if (change.user_id) emitToDriver(change.user_id, 'booking:dispatch_updated', event);
+  }
+}
 async function runAutoAdmission() {
   if (!await automaticEnabled()) return;
   // Repair missing demo directions for trips already inside, without inventing
@@ -133,10 +153,13 @@ async function runAutoAdmission() {
   const { act } = require('./dispatch.service');
   for (const item of candidates) {
     try { await act(null, 'Dispatcher', item.id, 'call', { expectedVersion: item.version, note: 'Bãi còn sức chứa. Xác nhận nhận lệnh để tới cổng vào; sau Gate In, đi theo điểm giao nhận trên app.' }); }
-    catch (error) { if (error.statusCode !== 409) throw error; }
+    catch (error) {
+      if (error.statusCode !== 409) throw error;
+      await recordBlock(item.id, item.version, error.message);
+    }
     const yard = await snapshot();
     if (!yard.automatic || !yard.available) break;
   }
 }
 module.exports = { snapshot, yardSnapshot, lock, requireSpace, assignDestination, runAutoAdmission, occupancySql,
-  automaticEnabled, setAutomatic };
+  automaticEnabled, setAutomatic, recordBlock };
