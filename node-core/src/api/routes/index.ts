@@ -14,6 +14,7 @@ import { createVehicleRouter } from '../../modules/vehicle/presentation/vehicle.
 import { createDriverRouter } from '../../modules/driver/presentation/driver.controller';
 import { createEquipmentRouter } from '../../modules/equipment/presentation/equipment.controller';
 import { createReeferRouter } from '../../modules/reefer/presentation/reefer.controller';
+import { createTerminalOperationsRouter } from '../../modules/terminal-operations/terminal.controller';
 
 const router = Router();
 const healthController = new HealthController();
@@ -40,6 +41,7 @@ export const nodeCoreRouteModules: NodeCoreRouteModule[] = [
   { prefix: '/drivers', tag: 'Drivers', secured: false, router: createDriverRouter() },
   { prefix: '/equipment', tag: 'Equipment', secured: false, router: createEquipmentRouter() },
   { prefix: '/reefer', tag: 'Reefer', secured: false, router: createReeferRouter() },
+  { prefix: '/terminal-operations', tag: 'TerminalOperations', secured: true, router: createTerminalOperationsRouter() },
 ];
 
 // Health Check

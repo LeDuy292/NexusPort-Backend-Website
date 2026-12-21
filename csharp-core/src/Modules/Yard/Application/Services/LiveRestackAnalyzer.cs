@@ -29,55 +29,7 @@ internal static class LiveRestackAnalyzer
             .Where(p => p.IsCurrent).ToListAsync(ct);
         var target = positions.SingleOrDefault(p => p.ContainerId == container.Id);
         if (target?.Slot?.Block == null)
-        {
-            var rawLoc = !string.IsNullOrWhiteSpace(request.Location) ? request.Location.Trim() : (request.BlockCode ?? "B02-01-01-1");
-            var parts = YardPosition.Normalize(rawLoc).Split(new[] { '-', '.' }, StringSplitOptions.RemoveEmptyEntries);
-            var bCode = parts.Length > 0 ? parts[0].Trim().ToUpperInvariant() : "B02";
-            var bay = parts.Length > 1 && int.TryParse(parts[1], out var b) ? b : 1;
-            var row = parts.Length > 2 && int.TryParse(parts[2], out var r) ? r : 1;
-            var tier = parts.Length > 3 && int.TryParse(parts[3], out var t) ? t : 1;
-
-            var block = await db.Set<YardBlock>().FirstOrDefaultAsync(bk => bk.Code.ToUpper() == bCode, ct);
-            if (block == null)
-            {
-                block = await db.Set<YardBlock>().FirstOrDefaultAsync(bk => bk.Code.ToUpper().StartsWith(bCode.Substring(0, 1)), ct)
-                     ?? await db.Set<YardBlock>().FirstOrDefaultAsync(ct);
-            }
-
-            if (block != null)
-            {
-                var slot = await db.Set<YardSlot>()
-                    .Include(s => s.Block)
-                    .FirstOrDefaultAsync(s => s.YardBlockId == block.Id && s.Bay == bay && s.Row == row && s.Tier == tier, ct);
-
-                if (slot == null)
-                {
-                    slot = new YardSlot(block.Id, bay, row, tier)
-                    {
-                        Status = "occupied",
-                        HasReeferPlug = block.IsReeferArea,
-                        ContainerLengthFt = 40
-                    };
-                    db.Set<YardSlot>().Add(slot);
-                    await db.SaveChangesAsync(ct);
-                    slot.Block = block;
-                }
-
-                var newPos = new ContainerPosition(container.Id, slot.Id)
-                {
-                    IsCurrent = true,
-                    PlacedAt = DateTime.UtcNow
-                };
-                db.Set<ContainerPosition>().Add(newPos);
-                await db.SaveChangesAsync(ct);
-                newPos.Slot = slot;
-                target = newPos;
-                positions.Add(newPos);
-            }
-        }
-
-        if (target?.Slot?.Block == null)
-            throw new ValidationException("Location", $"Container {number} chưa có vị trí bãi được xác nhận.");
+            throw new ValidationException("Location", $"Container {number} chưa có vị trí bãi được xác nhận (chưa hạ bãi hoặc đã rời bãi).");
 
         var source = target.Slot;
         var targetSnapshot = await YardContainerSnapshot.ReadAsync(db, number, ct);
@@ -118,11 +70,11 @@ internal static class LiveRestackAnalyzer
         try
         {
             var appRow = await db.Database.SqlQueryRaw<AppointmentQueryResult>(@"
-                SELECT b.booking_no AS ""BookingNo"", MIN(b.appointment_start) AS ""AppointmentAt""
+                SELECT b.booking_code AS ""BookingNo"", MIN(b.appointment_start) AS ""AppointmentAt""
                 FROM bookings b
                 JOIN booking_containers bc ON bc.booking_id = b.id
-                WHERE bc.container_id = {0} AND lower(b.status::text) IN ('approved', 'ready', 'checkedin')
-                GROUP BY b.booking_no
+                WHERE bc.container_id = {0} AND lower(b.status::text) IN ('approved', 'ready', 'checked_in', 'checkedin')
+                GROUP BY b.booking_code
                 LIMIT 1", container.Id).FirstOrDefaultAsync(ct);
             if (appRow != null)
             {
@@ -137,9 +89,12 @@ internal static class LiveRestackAnalyzer
             .Where(c => containerIds.Contains(c.Id)).ToListAsync(ct);
         var names = identities.ToDictionary(c => c.Id, c => c.ContainerNumber);
         var stack = positions.Where(p => p.Slot.YardBlockId == source.YardBlockId &&
-                p.Slot.Bay == source.Bay && p.Slot.Row == source.Row).ToList();
+                p.Slot.Row == source.Row &&
+                (p.Slot.Bay == source.Bay || p.Slot.Bay == source.Bay - 1 || p.Slot.Bay == source.Bay + 1)).ToList();
         var blockers = stack.Where(p => p.Slot.Tier > source.Tier)
-            .OrderByDescending(p => p.Slot.Tier).ToList();
+            .OrderByDescending(p => p.Slot.Tier)
+            .ThenBy(p => Math.Abs(p.Slot.Bay - source.Bay))
+            .ToList();
         if (blockers.Any(p => !names.ContainsKey(p.ContainerId)))
             throw new ValidationException("Stack", "Có container trong cột xếp chưa xác định được danh tính.");
 
@@ -191,6 +146,13 @@ internal static class LiveRestackAnalyzer
             if (snapshot?.LoadStatus != null &&
                 !string.Equals(snapshot.LoadStatus, "full", StringComparison.OrdinalIgnoreCase))
                 throw new ValidationException("LoadStatus", "Kế hoạch có container rỗng; cần xử lý ở quy trình khác.");
+            var blockerStatus = snapshot?.Status?.ToLowerInvariant() ?? "";
+            if (blockerStatus is "hold" or "customshold" or "blocked" or "damagedunsafe")
+                throw new ValidationException("ContainerStatus", $"Container chắn phía trên ({blockerNo}) đang ở trạng thái {snapshot?.Status}; không thể tự động di dời. Cần giải tỏa/kiểm tra trước.");
+            var blockerPowerActive = await db.Set<NexusPort.Modules.Yard.Domain.Entities.Reefer.ReeferPowerSession>()
+                .AnyAsync(s => s.ContainerId == position.ContainerId && s.IsActive && s.EndedAt == null, ct);
+            if (blockerPowerActive)
+                throw new ValidationException("ReeferPower", $"Container lạnh chắn phía trên ({blockerNo}) đang cắm điện; vui lòng rút điện trước khi lập kế hoạch đảo chuyển.");
             var isReefer = type.Contains("RF", StringComparison.OrdinalIgnoreCase) ||
                            type.Contains("RH", StringComparison.OrdinalIgnoreCase) ||
                            type.EndsWith("R1", StringComparison.OrdinalIgnoreCase) ||
@@ -210,7 +172,8 @@ internal static class LiveRestackAnalyzer
                     !(s.YardBlockId == source.YardBlockId && s.Bay == source.Bay && s.Row == source.Row) &&
                     (isReefer ? s.HasReeferPlug : !s.HasReeferPlug) &&
                     (!s.MaxWeightKg.HasValue ||
-                     (snapshot.GrossWeightKg.HasValue && snapshot.GrossWeightKg <= s.MaxWeightKg)) &&
+                     !snapshot.GrossWeightKg.HasValue ||
+                     snapshot.GrossWeightKg <= s.MaxWeightKg) &&
                     (s.Block.IsDangerousArea == isDangerous) &&
                     (s.Tier == 1 || allSlots.Any(below => below.YardBlockId == s.YardBlockId &&
                         below.Bay == s.Bay && below.Row == s.Row && below.Tier == s.Tier - 1 &&

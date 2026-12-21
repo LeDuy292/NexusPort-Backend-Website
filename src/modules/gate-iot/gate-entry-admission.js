@@ -88,7 +88,6 @@ async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = 
         AND now()>=e.valid_from AND now()<e.valid_until AND e.vehicle_plate=:plate
         AND e.driver_id=b.driver_id AND e.truck_id=b.truck_id
       WHERE b.status::text IN ('approved','ready')
-        AND lower(replace(COALESCE(b.gate_type::text,''),'_',''))<>'gateout'
         AND d.status::text NOT IN ('inactive','banned') AND t.status::text NOT IN ('inactive','maintenance')
         AND upper(regexp_replace(COALESCE(t.plate_number,b.vehicle_plate,''),'[^a-zA-Z0-9]','','g'))=:plate
         AND (:code = '' OR upper(b.booking_code)=:code)
