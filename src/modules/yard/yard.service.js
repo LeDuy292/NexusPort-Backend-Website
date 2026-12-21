@@ -502,7 +502,7 @@ async function getGateOutRequestById(id) {
   const formatted = formatGateOutRequest(request, slotMap);
   // Cho giao diện biết tài xế đã đến điểm giao nhận chưa để khóa nút điều khiển thiết bị khi chưa đến
   try {
-    formatted.driverHandover = await getDriverHandoverStatus(request.container_id);
+    formatted.driverHandover = await getDriverHandoverStatus(request.container_id, request.booking_code);
   } catch (err) {
     console.warn('[getGateOutRequestById] Failed to read driver handover status:', err.message);
   }
@@ -520,7 +520,7 @@ async function createLiftOrder(id, { rtgCrane, rtgOperator }, userId) {
     throw err;
   }
 
-  await assertDriverHandedOver(request.container_id);
+  await assertDriverHandedOver(request.container_id, request.booking_code);
 
   if (rtgCrane) request.rtg_crane = rtgCrane;
   if (rtgOperator) request.rtg_operator = rtgOperator;
@@ -552,7 +552,7 @@ async function updateFlowStep(id, { step, note }, userId) {
     err.statusCode = 400;
     throw err;
   }
-  if (targetStep > 0) await assertDriverHandedOver(request.container_id);
+  if (targetStep > 0) await assertDriverHandedOver(request.container_id, request.booking_code);
 
   request.flow_step = targetStep;
   if (targetStep >= 1 && request.status === 'PENDING') {

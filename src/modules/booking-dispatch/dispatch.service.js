@@ -6,6 +6,7 @@ const { POLICY, fail, activeBooking, decorate, checkArrival, checkCall, expected
 const { getNewManifestAppointment } = require('./manifest-appointment');
 const admission = require('./yard-admission');
 const { normalizeYardPosition } = require('../../utils/yard-position');
+const { matchRegistration } = require('./manifest-booking-source');
 const query = (sql, replacements = {}, transaction) => sequelize.query(sql, { replacements, transaction, type: QueryTypes.SELECT });
 
 const DEFAULT_CARRIER_ID = 'c1010101-0000-0000-0000-000000000001';
@@ -58,7 +59,6 @@ async function syncSingleManifestBooking(gb, context) {
       if (!Number.isFinite(fallbackEnd) || fallbackEnd <= Date.now()) return;
       newAppointment = { start: new Date(parsedFallback), end: new Date(fallbackEnd) };
     }
-    const startMs = existing ? new Date(existing.appointment_start).getTime() : newAppointment.start.getTime();
 
     const matchedCarrier = carriers.find(c =>
       c.id === gb.companyId ||
@@ -129,17 +129,28 @@ async function syncSingleManifestBooking(gb, context) {
                AND x.status::text NOT IN ('canceled','rejected','expired')) AS inbound_end
            FROM container_visits v
            WHERE v.container_id = :containerId AND v.visit_status IN ('planned','active')
+             AND ((NULLIF(v.source_reference,'') IS NOT NULL
+                   AND v.source_reference IN (NULLIF(:sourceManifestId,''),NULLIF(:sourceManifestNumber,''))
+                   AND (NULLIF(:blNumber,'') IS NULL OR upper(trim(v.bl_booking_no))=upper(trim(:blNumber))))
+               OR (NULLIF(v.source_reference,'') IS NULL AND NULLIF(:blNumber,'') IS NOT NULL
+                   AND upper(trim(v.bl_booking_no))=upper(trim(:blNumber))))
              AND NOT EXISTS (
                SELECT 1 FROM booking_containers bc JOIN bookings x ON x.id = bc.booking_id
                WHERE bc.container_visit_id = v.id AND x.booking_type = 'pickup'
                  AND (:existingId::uuid IS NULL OR x.id <> :existingId::uuid)
                  AND x.status::text NOT IN ('canceled','rejected','expired')
              )
-           ORDER BY v.created_at DESC LIMIT 1`,
-          { containerId: cont.id, existingId: existing?.id || null }
+           ORDER BY v.created_at DESC LIMIT 2`,
+          { containerId: cont.id, existingId: existing?.id || null,
+            sourceManifestId: gb.sourceManifestId || '', sourceManifestNumber: gb.sourceManifestNumber || '',
+            blNumber: gb.blNumber || gb.cargoDeclarationId || '' }
         );
+        if (visits.length > 1) throw fail('Có nhiều lượt tiếp nhận cùng nguồn/B/L; cần đối soát trước khi liên kết booking.');
         reusableVisit = visits[0] || null;
       }
+    }
+    if (bookingType === 'pickup' && !reusableVisit) {
+      throw fail('Chưa có lượt tiếp nhận đúng B/L của booking. Không tự dùng lượt lưu bãi khác hoặc tạo giả lượt hạ bãi.');
     }
 
     const bookingStatus = (gbStatus === 'ready' || gb.portBillPaid === true || String(gb.paymentStatus || '').toLowerCase() === 'paid')
@@ -250,46 +261,7 @@ async function syncSingleManifestBooking(gb, context) {
 
         let visitId = null;
         if (bookingType === 'pickup') {
-          if (reusableVisit) {
-            visitId = reusableVisit.id;
-            if (!reusableVisit.inbound_end && !reusableVisit.started_at) {
-              const visitStarted = new Date(startMs - 2 * 86400000);
-              const [otherActive] = await tQuery(
-                `SELECT id FROM container_visits WHERE container_id = :containerId AND id <> :visitId AND visit_status = 'active' LIMIT 1`,
-                { containerId: cont.id, visitId }
-              );
-              await tQuery(
-                `UPDATE container_visits SET visit_status = :vStatus, started_at = :startedAt, updated_at = now() WHERE id = :visitId`,
-                { vStatus: otherActive ? 'planned' : 'active', startedAt: visitStarted, visitId }
-              );
-            }
-          } else {
-            const visitStarted = new Date(startMs - 2 * 86400000);
-            const [otherActive] = await tQuery(
-              `SELECT id FROM container_visits WHERE container_id = :containerId AND visit_status = 'active' LIMIT 1`,
-              { containerId: cont.id }
-            );
-            const [createdVisit] = await tQuery(
-              `INSERT INTO container_visits
-                (visit_reference, container_id, declaration_id, load_status, cargo_type, gross_weight_kg,
-                 customer_name, seal_number, visit_status, started_at)
-               VALUES (:ref, :containerId, :declarationId, 'full', :cargoType::cargo_type, :grossWeightKg,
-                 :customerName, :sealNumber, :vStatus, :startedAt)
-               RETURNING id`,
-              {
-                ref: `YARD-SYNC-${bookingCode}`,
-                containerId: cont.id,
-                declarationId: decl.id,
-                cargoType,
-                grossWeightKg: Number(gb.grossWeightKg) || 24500,
-                customerName: gb.company || 'Khách hàng',
-                sealNumber: gb.sealNumber || 'SL-88412',
-                vStatus: otherActive ? 'planned' : 'active',
-                startedAt: visitStarted,
-              }
-            );
-            visitId = createdVisit.id;
-          }
+          visitId = reusableVisit.id;
           await tQuery(
             `INSERT INTO container_visit_access (container_visit_id, carrier_id) VALUES (:visitId, :carrierId) ON CONFLICT DO NOTHING`,
             { visitId, carrierId }
@@ -351,10 +323,12 @@ function extractEportRegistrationTrips(regRows) {
 
       const tripInfo = {
         eportOrderId: String(row.id || row.draftId),
+        eportDraftId: row.draftId ? String(row.draftId) : null,
         eportOrderNumber: row.number || '',
         companyId: row.carrierId || null,
         direction: flow,
         containerNo,
+        blNumber: ordCont?.blNumber || line?.declaration?.blNumber || null,
         containerType: ordCont?.typeCode || line?.declaration?.isoCode || '40HC',
         sealNumber: ordCont?.sealNumber || line?.declaration?.sealNumber || null,
         grossWeightKg: Number(ordCont?.grossWeightKg || line?.declaration?.weightKg) || 24500,
@@ -389,7 +363,7 @@ async function syncManifestGateBookings() {
   if (process.env.NODE_ENV === 'test') return;
   try {
     const [manifests, carriers, drivers, trucks, containerTypeRows, eportRegRows] = await Promise.all([
-      query(`SELECT payload->'generatedBookings' AS bookings FROM shipping_manifests
+      query(`SELECT id, payload->>'manifestNumber' AS "manifestNumber", payload->'generatedBookings' AS bookings FROM shipping_manifests
              WHERE (payload->>'portApprovalStatus' = 'PORT_APPROVED' OR payload->>'status' = 'PORT_APPROVED')
                AND jsonb_typeof(payload->'generatedBookings')='array' AND payload->'generatedBookings'<>'[]'::jsonb`),
       query('SELECT id, company_name FROM carriers'),
@@ -410,28 +384,19 @@ async function syncManifestGateBookings() {
       containerTypeIds.push(ct.id);
     }
 
-    const { activeByKey, activeByOrderCont, allActiveTrips, closedOrderIds } = extractEportRegistrationTrips(eportRegRows);
+    const { allActiveTrips, closedOrderIds } = extractEportRegistrationTrips(eportRegRows);
     const context = { carriers, drivers, trucks, containerTypes, containerTypeIds };
     const syncedContainerKeys = new Set();
 
     for (const manifest of manifests) {
       for (const rawGb of manifest.bookings) {
         try {
-          let gb = rawGb;
+          let gb = { ...rawGb, sourceManifestId: rawGb.sourceManifestId || manifest.id,
+            sourceManifestNumber: rawGb.sourceManifestNumber || manifest.manifestNumber };
           const contNo = String(gb?.containerId || gb?.containerNumber || '').trim().toUpperCase();
           const dir = (String(gb?.direction || '').toUpperCase() === 'IMPORT' || gb?.operation === 'Pickup') ? 'IMPORT' : 'EXPORT';
-          if (contNo) {
-            syncedContainerKeys.add(`${dir}:${contNo}`);
-            syncedContainerKeys.add(contNo);
-          }
 
-          // Container có nhiều đơn mở: ưu tiên đơn mới nhất (activeByKey giữ đơn cập nhật gần nhất),
-          // đơn cũ gắn sẵn trong booking chỉ dùng khi không còn đơn mới nào cho container này.
-          const matchedEport =
-            (contNo && activeByKey.get(`${dir}:${contNo}`)) ||
-            (contNo && activeByKey.get(contNo)) ||
-            (gb?.eportOrderId && contNo && activeByOrderCont.get(`${gb.eportOrderId}:${contNo}`)) ||
-            null;
+          const matchedEport = matchRegistration(gb, allActiveTrips);
 
           if (matchedEport) {
             gb = {
@@ -440,6 +405,7 @@ async function syncManifestGateBookings() {
               eportOrderId: matchedEport.eportOrderId || gb.eportOrderId,
               eportOrderNumber: matchedEport.eportOrderNumber || gb.eportOrderNumber,
               companyId: matchedEport.companyId || gb.companyId,
+              blNumber: matchedEport.blNumber || gb.blNumber || gb.cargoDeclarationId,
               driverId: matchedEport.driverId || gb.driverId,
               driverName: matchedEport.driverName || gb.driverName,
               licenseNumber: matchedEport.licenseNumber || gb.licenseNumber,
@@ -462,6 +428,7 @@ async function syncManifestGateBookings() {
           }
 
           await syncSingleManifestBooking(gb, context);
+          if (contNo && gb.eportOrderId) syncedContainerKeys.add(`${gb.eportOrderId}:${dir}:${contNo}`);
         } catch (err) {
           console.warn('[syncManifestGateBookings] Booking sync skipped:', rawGb?.id, err.message);
         }
@@ -470,10 +437,9 @@ async function syncManifestGateBookings() {
 
     // Đồng bộ các đơn ePort đã đặt tài xế & xe nhưng chưa nằm trong generatedBookings của shipping_manifests
     for (const eportTrip of allActiveTrips) {
-      const dirKey = `${eportTrip.direction}:${eportTrip.containerNo}`;
-      if (syncedContainerKeys.has(dirKey) || syncedContainerKeys.has(eportTrip.containerNo)) continue;
+      const dirKey = `${eportTrip.eportOrderId}:${eportTrip.direction}:${eportTrip.containerNo}`;
+      if (syncedContainerKeys.has(dirKey)) continue;
       syncedContainerKeys.add(dirKey);
-      syncedContainerKeys.add(eportTrip.containerNo);
       const shortOrder = String(eportTrip.eportOrderNumber || eportTrip.eportOrderId || 'EPORT').replace(/[^A-Z0-9]/gi, '').slice(-6).toUpperCase();
       const contSuffix = eportTrip.containerNo.slice(-4) || '0001';
       const dirTag = eportTrip.direction === 'IMPORT' ? 'IMP' : 'EXP';
@@ -491,6 +457,7 @@ async function syncManifestGateBookings() {
           containerType: eportTrip.containerType,
           sealNumber: eportTrip.sealNumber,
           grossWeightKg: eportTrip.grossWeightKg,
+          blNumber: eportTrip.blNumber,
           companyId: eportTrip.companyId,
           driverId: eportTrip.driverId,
           driverName: eportTrip.driverName,

@@ -7,7 +7,7 @@ const {generateToken} = require('../src/utils/jwt');
 const {initSocket,emitToDriver,emitToDispatchers} = require('../src/config/socket');
 let server,io,url;
 const sockets=[];
-const accounts={login1:{is_active:true,role:'Driver'},login2:{is_active:true,role:'Driver'},dispatcher:{is_active:true,role:'Dispatcher'},disabled:{is_active:false,role:'Driver'}};
+const accounts={login1:{is_active:true,email_verified_at:'2026-12-01T00:00:00Z',invitation_pending:false,role:'Driver'},login2:{is_active:true,email_verified_at:'2026-12-01T00:00:00Z',invitation_pending:false,role:'Driver'},dispatcher:{is_active:true,role:'Dispatcher'},disabled:{is_active:false,role:'Driver'}};
 const connect = (id,role) => new Promise((resolve,reject)=>{
   const socket=client(url,{auth:{token:generateToken({id,role})},transports:['websocket'],reconnection:false});
   sockets.push(socket);

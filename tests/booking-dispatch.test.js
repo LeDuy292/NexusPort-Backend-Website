@@ -281,7 +281,9 @@ test('transport accounts can open queue details scoped to the selected date', as
   const response = await request(app).get('/dispatch/board/booking?date=2026-10-17&bookingCode=bk-lookup')
     .set('Authorization', 'Bearer ' + token('Transport Company'));
   expect(response.body.data).toMatchObject({ id, group: 'queue' });
-  expect(sequelize.query.mock.calls[0][0]).not.toContain('gate_transactions');
+  // Queue scoping must not expose port-trip classification. Admission checks
+  // may inspect gate evidence but only expose a boolean reason to this reader.
+  expect(sequelize.query.mock.calls[0][0]).not.toContain('gate_in.checked_at');
   expect(sequelize.query.mock.calls[0][1].replacements.date).toBe('2026-10-17');
 });
 test('invalid booking ID is rejected before the service',async()=>{
