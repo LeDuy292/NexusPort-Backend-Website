@@ -82,6 +82,37 @@ async function syncFromDb(voyages, vessels) {
       containerCount: 0,
     });
   }
+
+  // Đồng bộ trạng thái cập cảng / làm hàng / rời cảng do Dispatcher xác nhận tại Điều Độ Tàu & Bãi
+  try {
+    const callRows = await sequelize.query(
+      `SELECT c.call_key, c.arrived_at, c.departed_at,
+              EXISTS(SELECT 1 FROM terminal_vessel_events e WHERE e.call_key = c.call_key AND e.action = 'load') AS has_load
+         FROM terminal_vessel_calls c`,
+      { type: QueryTypes.SELECT },
+    );
+    const byKey = new Map(callRows.map((c) => [String(c.call_key), c]));
+    for (const v of voyages) {
+      const candidateKeys = [
+        v.id ? `voyage:${v.id}` : null,
+        v.dbVoyageId ? `export:${v.dbVoyageId}` : null,
+        v.id ? `export:${v.id}` : null,
+      ].filter(Boolean);
+      const matched = candidateKeys.map((k) => byKey.get(k)).find(Boolean);
+      if (!matched) continue;
+      if (matched.arrived_at) v.ata = toVn(matched.arrived_at);
+      if (matched.departed_at) {
+        v.atd = toVn(matched.departed_at);
+        if (v.status !== 'COMPLETED') v.status = 'DEPARTED';
+      } else if (matched.arrived_at && matched.has_load) {
+        if (!['DEPARTED', 'COMPLETED'].includes(v.status)) v.status = 'OPERATING';
+      } else if (matched.arrived_at) {
+        if (!['OPERATING', 'DEPARTED', 'COMPLETED'].includes(v.status)) v.status = 'BERTHED';
+      }
+    }
+  } catch (err) {
+    console.warn('[voyageSync] sync terminal_vessel_calls skipped:', err.message);
+  }
 }
 
 /** Ghi chuyến xuất mới vào export_voyages (cùng mã chuyến). Chuyến nhập bỏ qua. */
