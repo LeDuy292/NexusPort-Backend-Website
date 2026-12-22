@@ -624,35 +624,26 @@ public class YardTaskService : IYardTaskService
         var container = await _context.Set<NexusPort.Modules.Container.Domain.Entities.Container>()
             .FirstOrDefaultAsync(c => c.ContainerNumber.ToUpper() == cleanContainerNo, cancellationToken);
 
-        // 2. Xác định vị trí gốc nếu chưa có
-        string fromLocation = dto.FromLocation?.Trim() ?? string.Empty;
-        string sourceBlock = dto.SourceBlockCode?.Trim() ?? string.Empty;
-
-        if (string.IsNullOrWhiteSpace(fromLocation) && container != null)
-        {
-            var currentPosition = await _context.Set<ContainerPosition>()
-                .Include(cp => cp.Slot)
-                .ThenInclude(s => s.Block)
-                .FirstOrDefaultAsync(cp => cp.ContainerId == container.Id && cp.IsCurrent, cancellationToken);
-
-            if (currentPosition?.Slot != null)
-            {
-                var blockCode = currentPosition.Slot.Block?.Code ?? "A01";
-                fromLocation = YardPosition.Format(blockCode, currentPosition.Slot.Bay, currentPosition.Slot.Row, currentPosition.Slot.Tier);
-                if (string.IsNullOrWhiteSpace(sourceBlock))
-                {
-                    sourceBlock = blockCode;
-                }
-            }
-        }
-
-        if (string.IsNullOrWhiteSpace(fromLocation))
-        {
-            fromLocation = "A01.01.01.1";
-            sourceBlock = "A01";
-        }
+        // Always use the current physical position, never a client-supplied origin.
+        var currentPosition = container == null ? null : await _context.Set<ContainerPosition>()
+            .Include(cp => cp.Slot).ThenInclude(slot => slot.Block)
+            .FirstOrDefaultAsync(cp => cp.ContainerId == container.Id && cp.IsCurrent, cancellationToken);
+        if (currentPosition?.Slot?.Block == null)
+            throw new ValidationException("ContainerNo", "Container không có vị trí thực tế trong bãi.");
+        var sourceSlot = currentPosition.Slot;
+        var fromLocation = YardPosition.Format(sourceSlot.Block.Code, sourceSlot.Bay, sourceSlot.Row, sourceSlot.Tier);
+        if (ParseSlotLocation(fromLocation) == ParseSlotLocation(dto.ToLocation))
+            throw new ValidationException("ToLocation", "Vị trí đích phải khác vị trí hiện tại.");
+        if (await _context.Set<YardTask>().AnyAsync(t => t.ContainerNo == cleanContainerNo && t.OperationType == "Relocate"
+            && t.Status != "Completed" && t.Status != "Cancelled" && t.Status != "Canceled", cancellationToken))
+            throw new ValidationException("ContainerNo", "Container đã có lệnh chuyển chưa hoàn tất.");
 
         var physicalSnapshot = await YardContainerSnapshot.ReadAsync(_context,cleanContainerNo,cancellationToken);
+
+        var (destinationBlock, destinationBay, destinationRow, destinationTier) = ParseSlotLocation(dto.ToLocation);
+        if (!await _context.Set<YardSlot>().AnyAsync(slot => slot.Block.Code == destinationBlock
+            && slot.Bay == destinationBay && slot.Row == destinationRow && slot.Tier == destinationTier, cancellationToken))
+            throw new ValidationException("ToLocation", "Ô đích không tồn tại trong sơ đồ bãi hiện tại.");
 
         // 3. Validate Target Slot
         var validationResult = await ValidateTargetSlotAsync(new ValidateSlotRequestDto
@@ -667,19 +658,7 @@ public class YardTaskService : IYardTaskService
             throw new ValidationException("ToLocation", $"Vị trí đích [{dto.ToLocation}] không hợp lệ: {validationResult.Message}");
         }
 
-        // 4. Tính chi phí di chuyển nội bộ
-        decimal internalFee = dto.InternalFee ?? 0;
-        if (dto.InternalFee == null)
-        {
-            var feeCalc = await CalculateShiftingFeeAsync(new CalculateShiftingFeeRequestDto
-            {
-                ContainerNo = cleanContainerNo,
-                ContainerType = physicalSnapshot?.TypeCode ?? string.Empty,
-                ShiftingReason = dto.ShiftingReason,
-                IsBillable = dto.IsBillable
-            }, cancellationToken);
-            internalFee = feeCalc.Fee;
-        }
+        const decimal internalFee = 0;
 
         // 5. Sinh mã lệnh
         var randomSuffix = new Random().Next(1000, 9999);
@@ -699,7 +678,7 @@ public class YardTaskService : IYardTaskService
             toLocation: dto.ToLocation.Trim(),
             priority: string.IsNullOrWhiteSpace(dto.Priority) ? "Normal" : dto.Priority,
             status: dto.EquipmentId.HasValue ? "Ready" : "Assigned",
-            containerType: dto.ContainerType ?? "40FT HC",
+            containerType: physicalSnapshot?.TypeCode ?? dto.ContainerType ?? string.Empty,
             cargoType: container?.Description ?? "Hàng Khô",
             dueTime: DateTime.UtcNow.AddHours(2),
             notes: dto.Notes,

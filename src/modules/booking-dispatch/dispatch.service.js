@@ -393,7 +393,7 @@ function extractEportRegistrationTrips(regRows) {
   return { activeByKey, activeByOrderCont, allActiveTrips, closedOrderIds };
 }
 
-async function syncManifestGateBookings() {
+async function syncManifestGateBookings({ bookingCode: targetBookingCode } = {}) {
   if (process.env.NODE_ENV === 'test') return;
   try {
     const [manifests, carriers, drivers, trucks, containerTypeRows, eportRegRows] = await Promise.all([
@@ -442,6 +442,7 @@ async function syncManifestGateBookings() {
 
     for (const manifest of manifests) {
       for (const rawGb of manifest.bookings) {
+        if (targetBookingCode && String(rawGb.id || rawGb.bookingCode || "").trim() !== targetBookingCode) continue;
         try {
           let gb = { ...rawGb, sourceManifestId: rawGb.sourceManifestId || manifest.id,
             sourceManifestNumber: rawGb.sourceManifestNumber || manifest.manifestNumber,
@@ -506,6 +507,7 @@ async function syncManifestGateBookings() {
 
     // Đồng bộ các đơn ePort đã đặt tài xế & xe nhưng chưa nằm trong generatedBookings của shipping_manifests
     for (const eportTrip of allActiveTrips) {
+      if (targetBookingCode) continue;
       const dirKey = `${eportTrip.eportOrderId}:${eportTrip.direction}:${eportTrip.containerNo}`;
       if (syncedContainerKeys.has(dirKey)) continue;
       syncedContainerKeys.add(dirKey);

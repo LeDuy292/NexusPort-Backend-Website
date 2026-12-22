@@ -3,14 +3,23 @@ import { isDeepStrictEqual } from 'util';
 import { PoolClient } from 'pg';
 import { getClient } from '../../infrastructure/database/db';
 import { ConflictError, NotFoundError, ValidationError } from '../../shared/errors/app-error';
-import { berthAvailability, buildCalls, departureSummary, Document, overview, Snapshot } from './terminal.model';
+import { berthAvailability, buildCalls, departureSummary, Document, instant, overview, Snapshot } from './terminal.model';
+
+const withActionEvent = (result: any, input: TerminalAction, row?: Document) => row?.occurredAt ? {
+  ...result, event: { action: input.action, count: input.containerIds.length, reason: input.reason,
+    actor: row.actor, occurredAt: instant(row.occurredAt) },
+} : result;
 
 export type TerminalAction = { requestId: string; callKey: string; expectedVersion: number; action: 'arrive'|'load'|'exclude'|'depart'|'receive'; containerIds: string[]; reason: string; departureAcknowledgement?: ReturnType<typeof departureSummary> };
 export class TerminalOperationsService {
   private overviewReads = new Map<string, { expires: number; promise: Promise<any> }>();
   constructor(private connect = getClient) {}
-  private async snapshot(client: PoolClient, summary = false): Promise<Snapshot> {
-    // Static statements in one round trip; no user input is interpolated here.
+  private async snapshot(client: PoolClient, summary = false, callKey?: string): Promise<Snapshot> {
+    // Only a strictly validated UUID may enter this batched statement. Keep all
+    // voyage/manifest identities for unambiguous matching, but read physical
+    // evidence only for the selected export voyage instead of the whole port.
+    const voyageId = /^export:([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.exec(callKey || '')?.[1];
+    const scope = callKey === undefined ? '' : voyageId ? ` AND b.voyage_id='${voyageId}'::uuid` : ' AND false';
     const statements = ['SELECT * FROM export_voyages ORDER BY etd,id',
       "SELECT doc_key,data FROM shipping_line_documents WHERE kind='VOYAGE' ORDER BY seq",
       `SELECT id,payload - 'generatedBookings' - 'eportOrders' - 'history' - 'blGroups' AS payload FROM shipping_manifests WHERE payload->>'status' IN ('SENT_TO_PORT','PORT_APPROVED','DISCHARGING','RECONCILED') OR NULLIF(payload->>'sentToPortAt','') IS NOT NULL ORDER BY created_at,id`,
@@ -39,7 +48,7 @@ export class TerminalOperationsService {
         LEFT JOIN yard_slots s ON s.id=p.slot_id LEFT JOIN yard_blocks block ON block.id=s.block_id
         WHERE l.export_container_id=e.id ORDER BY p.placed_at DESC NULLS LAST,visit.started_at DESC LIMIT 1
       ) evidence ON true
-      WHERE b.status NOT IN ('Cancelled','Rejected') OR e.departure_outcome IS NOT NULL ORDER BY e.container_no,e.id`];
+      WHERE (b.status NOT IN ('Cancelled','Rejected') OR e.departure_outcome IS NOT NULL)${scope} ORDER BY e.container_no,e.id`];
     const results = await client.query(statements.join(';\n')) as unknown as { rows: Document[] }[];
     return { voyages: results[0].rows, documents: results[1].rows, manifests: results[2].rows, states: results[3].rows, containers: results[4].rows };
   }
@@ -68,8 +77,8 @@ export class TerminalOperationsService {
     if (this.overviewReads.size > 3) this.overviewReads.delete(this.overviewReads.keys().next().value!);
     return entry.promise;
   }
-  private async find(client: PoolClient, key: string) {
-    const call = buildCalls(await this.snapshot(client)).find(c => c.key === key);
+  private async find(client: PoolClient, key: string, summary = false) {
+    const call = buildCalls(await this.snapshot(client, summary, key)).find(c => c.key === key);
     if (!call) throw new NotFoundError('Chuyến tàu'); return call;
   }
   async getCall(key: string): Promise<Document> {
@@ -95,12 +104,15 @@ export class TerminalOperationsService {
       }
       // All dispatcher actions for a call are serialized. Replays are checked before stale versions.
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['terminal-call:' + input.callKey]);
-      const replay = (await client.query('SELECT actor_id,payload,result FROM terminal_vessel_events WHERE request_id=$1', [input.requestId])).rows[0];
+      const replay = (await client.query(`SELECT actor_id,payload,result,occurred_at AS "occurredAt",
+        (SELECT username FROM users WHERE id=actor_id) AS actor FROM terminal_vessel_events WHERE request_id=$1`, [input.requestId])).rows[0];
       if (replay) {
         if (replay.actor_id !== actor || !isDeepStrictEqual(replay.payload, input)) throw new ConflictError('Mã xác nhận đã được dùng cho nội dung khác.');
-        await client.query('COMMIT'); return replay.result;
+        await client.query('COMMIT'); return withActionEvent(replay.result, input, replay);
       }
-      let call = await this.find(client, input.callKey);
+      // The first read only locates the records to lock; readiness is always
+      // re-read with physical evidence after acquiring those locks below.
+      let call = await this.find(client, input.callKey, true);
       if (call.exportVoyageId) {
         // Entry receipt already locks its transport booking before touching the
         // export source. Preserve that order when departure cancels late trucks.
@@ -169,8 +181,9 @@ export class TerminalOperationsService {
       }
       await client.query('UPDATE terminal_vessel_calls SET version=version+1 WHERE call_key=$1', [call.key]);
       const result = { call: await this.find(client, call.key), affected: input.containerIds.length };
-      await client.query(`INSERT INTO terminal_vessel_events(request_id,call_key,action,actor_id,payload,result) VALUES($1,$2,$3,$4,$5,$6)`, [input.requestId, call.key, input.action, actor, input, result]);
-      await client.query('COMMIT'); return result;
+      const event = (await client.query(`INSERT INTO terminal_vessel_events(request_id,call_key,action,actor_id,payload,result) VALUES($1,$2,$3,$4,$5,$6)
+        RETURNING occurred_at AS "occurredAt",(SELECT username FROM users WHERE id=actor_id) AS actor`, [input.requestId, call.key, input.action, actor, input, result])).rows[0];
+      await client.query('COMMIT'); return withActionEvent(result, input, event);
     } catch (error) { await client.query('ROLLBACK'); throw error; } finally { this.overviewReads.clear(); client.release(); }
   }
   private async syncVoyage(client: PoolClient, call: Document, status: string, field: 'ata'|'atd') {
