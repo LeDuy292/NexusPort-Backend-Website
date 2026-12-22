@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 
 const { Op } = require('sequelize');
 const evidenceStorage = require('../../utils/evidenceStorage');
@@ -675,7 +675,7 @@ class GateOutDeliveryService {
         const recipientRole = direction === 'export' ? 'shipper' : 'consignee';
         const notifTitle = `Phiếu e-EIR ${referenceNo} — Container ${yardReq.container_id}`;
         const notifMessage = `Cảng Quốc tế Tiên Sa đã phát hành phiếu giao nhận container điện tử ${referenceNo} cho container ${yardReq.container_id} (Booking ${carrierRow.bookingCode || yardReq.booking_code || '—'}, xe ${finalTruck}, tài xế ${finalDriver}, seal ${finalSeal}). Tình trạng vỏ: ${finalCondition}.`;
-        const actionUrl = `/booking?eir=${encodeURIComponent(referenceNo)}`;
+        const actionUrl = `/carrier-eir?eir=${encodeURIComponent(referenceNo)}`;
         const notifData = {
           eirNo: referenceNo,
           referenceNo,

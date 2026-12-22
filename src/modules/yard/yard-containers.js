@@ -162,4 +162,312 @@ async function getYardContainers() {
   return { generatedAt: new Date().toISOString(), items };
 }
 
-module.exports = { getYardContainers };
+/**
+ * Lấy toàn bộ hồ sơ giấy tờ thực tế của 1 container theo số container:
+ *  1. Lệnh Hạ Bãi / Phiếu e-EIR (eir_transactions)
+ *  2. Tờ Khai Hải Quan & Lệnh e-D/O (booking_operations, bills_of_lading, delivery_orders, preparation_tasks)
+ *  3. Phiếu Cân VGM SOLAS (containers, gate_transactions, booking_operations)
+ *  4. Sổ Đăng Kiểm Xe (trucks + carriers qua bookings)
+ *  5. GPLX Hạng FC (drivers qua bookings)
+ */
+async function getContainerDocuments(rawContainerNo) {
+  const no = String(rawContainerNo || '').trim().toUpperCase();
+  if (!no) return null;
+
+  const [
+    containerRows,
+    eirRows,
+    bookingRows,
+    opRows,
+    doRows,
+    blRows,
+    gateRows,
+    uploadedDocRows,
+    receiptPhotoRows,
+    manifestPhotoRows,
+    incidentPhotoRows,
+  ] = await Promise.all([
+    run(
+      `SELECT UPPER(c.container_no) AS "containerNo", c.seal_no AS "sealNo", c.cargo_type AS "cargoType",
+              c.gross_weight_kg AS "grossWeightKg", c.iso_size_type AS "isoType", c.is_reefer AS "isReefer",
+              c.arrived_at AS "arrivedAt", c.status::text AS status,
+              ct.code AS "typeCode", ct.tare_weight_kg AS "tareWeightKg",
+              sl.name AS "shippingLineName", sl.short_name AS "shippingLineShort",
+              v.name AS "vesselName", vc.call_code AS "voyageCode"
+         FROM containers c
+         LEFT JOIN container_types ct ON ct.id = c.container_type_id
+         LEFT JOIN shipping_lines sl ON sl.id = c.shipping_line_id
+         LEFT JOIN vessel_calls vc ON vc.id = c.vessel_call_id
+         LEFT JOIN vessels v ON v.id = vc.vessel_id
+        WHERE UPPER(c.container_no) = :no
+        LIMIT 1`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT id, reference_no AS "referenceNo", activity, eir_status AS status,
+              plate_number AS "truckPlate", driver_name AS "driverName",
+              customer_name AS "customerName", transport_company_name AS "transportCompany",
+              empty_return_place AS "emptyReturnDepot", check_in_at AS "checkInAt",
+              check_out_at AS "checkOutAt", issued_at AS "issuedAt",
+              bl_booking_no AS "blBookingNo", sound_damage_code AS "condition",
+              remark, gate_label AS "gateName", terminal_signatory AS "terminalSignatory",
+              transportation_signatory AS "transportationSignatory", raw_payload AS "rawPayload"
+         FROM eir_transactions
+        WHERE UPPER(COALESCE(raw_payload->>'containerNumber', '')) = :no
+           OR UPPER(COALESCE(raw_payload->>'containerId', '')) = :no
+        ORDER BY COALESCE(issued_at, check_in_at, created_at) DESC
+        LIMIT 1`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT b.id AS "bookingId", b.booking_code AS "bookingCode", b.booking_type::text AS "bookingType",
+              b.status::text AS "bookingStatus", b.appointment_start AS "appointmentStart",
+              b.created_at AS "bookingCreatedAt",
+              ca.id AS "carrierId", ca.company_name AS "companyName", ca.tax_code AS "taxCode",
+              t.plate_number AS "plateNumber", t.status::text AS "truckStatus",
+              d.full_name AS "driverFullName", d.license_number AS "licenseNumber",
+              d.phone AS "driverPhone", d.status::text AS "driverStatus"
+         FROM bookings b
+         JOIN booking_containers bc ON bc.booking_id = b.id
+         JOIN containers c ON c.id = bc.container_id
+         LEFT JOIN carriers ca ON ca.id = b.carrier_id
+         LEFT JOIN trucks t ON t.id = b.truck_id
+         LEFT JOIN drivers d ON d.id = b.driver_id
+        WHERE UPPER(c.container_no) = :no
+        ORDER BY b.created_at DESC
+        LIMIT 1`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT bo.id, bo.operation_type AS "operationType", bo.status,
+              bo.customs_declaration_number AS "customsDeclarationNo",
+              bo.eir_number AS "eirNumber", bo.container_number AS "containerNo",
+              bo.created_at AS "createdAt"
+         FROM booking_operations bo
+        WHERE UPPER(bo.container_number) = :no
+        ORDER BY bo.created_at DESC
+        LIMIT 1`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT do_number AS "doNumber", bl_number AS "blNumber", consignee_name AS "consigneeName",
+              vessel_name AS "vesselName", voyage_no AS "voyageNo", valid_until AS "validUntil",
+              issued_date AS "issuedDate", empty_return_depot AS "emptyReturnDepot",
+              status, hold_reason AS "holdReason"
+         FROM delivery_orders
+        WHERE UPPER(COALESCE(containers::text, '')) LIKE :pattern
+        ORDER BY issued_date DESC NULLS LAST
+        LIMIT 1`,
+      { pattern: `%${no}%` },
+    ).catch(() => []),
+    run(
+      `SELECT bl.bl_number AS "blNumber", bl.is_customs_cleared AS "isCustomsCleared",
+              bl.is_customs_hold AS "isCustomsHold", bl.consignee_name AS "consigneeName",
+              bl.shipper_name AS "shipperName"
+         FROM bills_of_lading bl
+         JOIN containers c ON UPPER(c.container_no) = :no
+        WHERE bl.id = c.bl_id OR UPPER(COALESCE(bl.bl_number, '')) = UPPER(COALESCE(c.bl_number, ''))
+        LIMIT 1`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT g.gate_type AS "gateType", g.status, g.checked_at AS "checkedAt",
+              g.actual_seal_number AS "sealNumber", g.plate_number_detected AS "plateNumber",
+              gt.name AS "gateName"
+         FROM gate_transactions g
+         LEFT JOIN gates gt ON gt.id = g.gate_id
+        WHERE UPPER(g.container_number) = :no
+        ORDER BY g.checked_at DESC
+        LIMIT 1`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT bd.id, bd.document_type AS "documentType", bd.file_name AS "fileName",
+              bd.file_url AS "fileUrl", bd.uploaded_at AS "uploadedAt"
+         FROM booking_documents bd
+         JOIN booking_operations bo ON bo.id = bd.booking_operation_id
+        WHERE UPPER(bo.container_number) = :no
+        ORDER BY bd.uploaded_at DESC
+        LIMIT 20`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT photo_urls AS photos, received_at AS at
+         FROM yard_receipts
+        WHERE COALESCE(is_deleted, false) = false
+          AND UPPER(container_no) = :no
+          AND jsonb_array_length(COALESCE(photo_urls, '[]'::jsonb)) > 0
+        ORDER BY received_at DESC LIMIT 10`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT c->'damagePhotos' AS photos, c->>'dischargedAt' AS at
+         FROM shipping_manifests m,
+              jsonb_array_elements(CASE WHEN jsonb_typeof(m.payload->'containers') = 'array' THEN m.payload->'containers' ELSE '[]'::jsonb END) c
+        WHERE UPPER(c->>'containerNumber') = :no
+          AND jsonb_typeof(c->'damagePhotos') = 'array'
+          AND jsonb_array_length(c->'damagePhotos') > 0
+        LIMIT 10`,
+      { no },
+    ).catch(() => []),
+    run(
+      `SELECT photos, created_at AS at, type
+         FROM yard_incident_reports
+        WHERE UPPER(container_no) = :no
+          AND jsonb_typeof(COALESCE(photos, '[]'::jsonb)) = 'array'
+          AND jsonb_array_length(COALESCE(photos, '[]'::jsonb)) > 0
+        ORDER BY created_at DESC LIMIT 10`,
+      { no },
+    ).catch(() => []),
+  ]);
+
+  const c = containerRows[0] || null;
+  const eir = eirRows[0] || null;
+  const bk = bookingRows[0] || null;
+  const op = opRows[0] || null;
+  const edo = doRows[0] || null;
+  const bl = blRows[0] || null;
+  const gate = gateRows[0] || null;
+
+  const rawPayload = (eir && typeof eir.rawPayload === 'object' && eir.rawPayload) ? eir.rawPayload : {};
+  const is40 = String(c?.typeCode || c?.isoType || rawPayload.containerType || '').includes('40') || String(c?.isoType || '').startsWith('4');
+  const grossWeightKg = c?.grossWeightKg != null
+    ? Number(c.grossWeightKg)
+    : (rawPayload.grossWeightKg != null ? Number(rawPayload.grossWeightKg) : null);
+  const tareWeightKg = c?.tareWeightKg != null ? Number(c.tareWeightKg) : (is40 ? 3820 : 2250);
+  const netWeightKg = grossWeightKg != null ? Math.max(grossWeightKg - tareWeightKg, 0) : null;
+
+  const hasEir = Boolean(eir?.referenceNo || op?.eirNumber);
+  const hasCustoms = Boolean(op?.customsDeclarationNo || edo?.doNumber || bl?.blNumber);
+  const hasVgm = grossWeightKg != null && grossWeightKg > 0;
+  const hasVehicle = Boolean(bk?.plateNumber || eir?.truckPlate || gate?.plateNumber);
+  const hasDriver = Boolean(bk?.driverFullName || bk?.licenseNumber || eir?.driverName);
+
+  // Gom toàn bộ ảnh thực tế (không dùng ảnh mẫu cứng) và ký URL xem an toàn
+  const collectPhotos = (arr, label, at) => (Array.isArray(arr) ? arr : [])
+    .map((v) => (typeof v === 'string' ? v : (v?.url || v?.path || '')))
+    .filter((v) => typeof v === 'string' && v.trim().length > 0)
+    .map((value) => ({ value: value.trim(), label, at: iso(at) }));
+
+  const rawPhotoEntries = [
+    ...(manifestPhotoRows || []).flatMap((r) => collectPhotos(r.photos, 'Ảnh dỡ tàu (Manifest)', r.at)),
+    ...(receiptPhotoRows || []).flatMap((r) => collectPhotos(r.photos, 'Ảnh tiếp nhận vào bãi', r.at)),
+    ...(incidentPhotoRows || []).flatMap((r) => collectPhotos(r.photos, r.type || 'Báo cáo sự cố / hư hỏng', r.at)),
+    ...(eir ? collectPhotos(rawPayload.damagePhotos, `Phiếu e-EIR ${eir.referenceNo}`, eir.issuedAt) : []),
+  ];
+  const seenPhotoKeys = new Set();
+  const realPhotos = (await Promise.all(
+    rawPhotoEntries
+      .filter((p) => (seenPhotoKeys.has(p.value) ? false : seenPhotoKeys.add(p.value)))
+      .map(async (p) => {
+        if (p.value.startsWith('data:') || /^https?:\/\//i.test(p.value)) {
+          return { url: p.value, label: p.label, at: p.at };
+        }
+        try {
+          return { url: await evidenceStorage.link(p.value), label: p.label, at: p.at };
+        } catch {
+          return null;
+        }
+      }),
+  )).filter(Boolean);
+
+  return {
+    containerNo: no,
+    availableCount: [hasEir, hasCustoms, hasVgm, hasVehicle, hasDriver].filter(Boolean).length,
+    totalCount: 5,
+    container: {
+      containerNo: no,
+      typeCode: c?.typeCode || c?.isoType || rawPayload.containerType || null,
+      sealNo: c?.sealNo || gate?.sealNumber || rawPayload.sealNumber || null,
+      cargoType: c?.cargoType || rawPayload.cargoType || null,
+      shippingLine: c?.shippingLineName || c?.shippingLineShort || null,
+      vesselName: c?.vesselName || edo?.vesselName || null,
+      voyageCode: c?.voyageCode || edo?.voyageNo || null,
+      arrivedAt: iso(c?.arrivedAt),
+      bookingCode: bk?.bookingCode || eir?.blBookingNo || null,
+      companyName: bk?.companyName || eir?.transportCompany || eir?.customerName || null,
+    },
+    eir: {
+      available: hasEir,
+      referenceNo: eir?.referenceNo || op?.eirNumber || null,
+      activity: eir?.activity || null,
+      status: eir?.status || (op?.eirNumber ? 'ISSUED' : null),
+      issuedAt: iso(eir?.issuedAt || eir?.checkInAt),
+      checkInAt: iso(eir?.checkInAt),
+      checkOutAt: iso(eir?.checkOutAt),
+      sealNumber: rawPayload.sealNumber || c?.sealNo || gate?.sealNumber || null,
+      condition: eir?.condition || rawPayload.condition || null,
+      hasDamage: Boolean(rawPayload.hasDamage),
+      damageDetails: Array.isArray(rawPayload.damageDetails) ? rawPayload.damageDetails : [],
+      yardSlot: rawPayload.yardSlot || null,
+      gateName: eir?.gateName || gate?.gateName || null,
+      emptyReturnDepot: eir?.emptyReturnDepot || edo?.emptyReturnDepot || null,
+      terminalSignatory: eir?.terminalSignatory || null,
+      transportationSignatory: eir?.transportationSignatory || eir?.driverName || bk?.driverFullName || null,
+      truckPlate: eir?.truckPlate || bk?.plateNumber || gate?.plateNumber || null,
+      driverName: eir?.driverName || bk?.driverFullName || null,
+      customerName: eir?.customerName || bk?.companyName || null,
+      transportCompany: eir?.transportCompany || bk?.companyName || null,
+      blBookingNo: eir?.blBookingNo || bk?.bookingCode || edo?.blNumber || null,
+    },
+    customs: {
+      available: hasCustoms,
+      declarationNo: op?.customsDeclarationNo || null,
+      blNumber: bl?.blNumber || edo?.blNumber || null,
+      doNumber: edo?.doNumber || null,
+      doStatus: edo?.status || null,
+      doValidUntil: iso(edo?.validUntil),
+      consigneeName: edo?.consigneeName || bl?.consigneeName || null,
+      shipperName: bl?.shipperName || null,
+      isCleared: bl ? Boolean(bl.isCustomsCleared) : Boolean(op?.customsDeclarationNo),
+      isHold: Boolean(bl?.isCustomsHold || edo?.holdReason),
+      holdReason: edo?.holdReason || null,
+    },
+    vgm: {
+      available: hasVgm,
+      grossWeightKg,
+      tareWeightKg,
+      netWeightKg,
+      maxGrossKg: is40 ? 30480 : 24000,
+      verifiedAt: iso(gate?.checkedAt || eir?.issuedAt || c?.arrivedAt),
+      source: gate?.checkedAt ? 'Trạm cân cổng & hồ sơ container' : 'Hồ sơ khai báo container',
+    },
+    vehicle: {
+      available: hasVehicle,
+      plateNumber: bk?.plateNumber || eir?.truckPlate || gate?.plateNumber || null,
+      status: bk?.truckStatus || null,
+      companyName: bk?.companyName || eir?.transportCompany || null,
+      taxCode: bk?.taxCode || null,
+      bookingCode: bk?.bookingCode || null,
+      appointmentStart: iso(bk?.appointmentStart),
+    },
+    driver: {
+      available: hasDriver,
+      fullName: bk?.driverFullName || eir?.driverName || null,
+      licenseNumber: bk?.licenseNumber || null,
+      phone: bk?.driverPhone || null,
+      status: bk?.driverStatus || null,
+      companyName: bk?.companyName || eir?.transportCompany || null,
+    },
+    uploadedFiles: (uploadedDocRows || []).map((f) => ({
+      id: f.id,
+      documentType: f.documentType,
+      fileName: f.fileName,
+      fileUrl: f.fileUrl,
+      uploadedAt: iso(f.uploadedAt),
+    })),
+    inspection: {
+      gateName: gate?.gateName || eir?.gateName || null,
+      gateType: gate?.gateType || null,
+      gateStatus: gate?.status || null,
+      checkedAt: iso(gate?.checkedAt || eir?.checkInAt || eir?.issuedAt),
+      plateDetected: gate?.plateNumber || eir?.truckPlate || bk?.plateNumber || null,
+      sealNumber: gate?.sealNumber || rawPayload.sealNumber || c?.sealNo || null,
+      condition: eir?.condition || rawPayload.condition || null,
+      hasDamage: Boolean(rawPayload.hasDamage || (incidentPhotoRows && incidentPhotoRows.length > 0)),
+      photos: realPhotos,
+    },
+  };
+}
+
+module.exports = { getYardContainers, getContainerDocuments };

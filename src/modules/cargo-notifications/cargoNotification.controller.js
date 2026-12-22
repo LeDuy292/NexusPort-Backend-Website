@@ -148,11 +148,17 @@ class CargoNotificationController {
   async getDocuments(req, res, next) {
     try {
       const { type = 'all', search = '', limit = 30, offset = 0 } = req.query;
+      const user = req.user || {};
+      const role = String(user.role || '').toLowerCase();
+      const isCarrier = role === 'transport company' || role === 'carrier staff';
+      const carrierId = isCarrier ? (user.carrierId || user.CarrierId || null) : null;
       const result = await cargoNotificationService.getDocuments({
         type,
         search,
         limit: Number(limit),
         offset: Number(offset),
+        carrierId,
+        userId: isCarrier ? user.id : null,
       });
 
       res.json({
