@@ -44,6 +44,8 @@ export function readinessReasons(c: Document, arrived: boolean, departed: boolea
   if (!(Number(c.vgm_kg) > 0) || !c.seal_number) reasons.push('Thiếu VGM hoặc số seal');
   if (!c.visit_id || !c.position_id || c.visit_status !== 'active' || c.physical_status !== 'in_yard') reasons.push('Chưa hạ bãi đúng lượt tiếp nhận');
   if (!arrived) reasons.push('Chưa xác nhận tàu cập cảng');
+  if (c.reefer_power_status === 'ACTIVE')
+    reasons.unshift(`Cont lạnh đang cắm điện tại ổ ${c.reefer_plug_code || '—'}: cần ngắt nguồn điện (kết thúc phiên cấp điện ở trang Quản lý cont lạnh) trước khi xếp lên tàu`);
   return reasons;
 }
 export const readiness = (c: Document, arrived: boolean, departed: boolean): string | null => readinessReasons(c, arrived, departed)[0] || null;
