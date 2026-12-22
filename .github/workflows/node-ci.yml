@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - develop
+      - 'fix/terminal-*'
     paths:
       - 'node-core/**'
       - 'database/scripts/migration-state.*'
@@ -49,4 +50,4 @@ jobs:
         run: npm run lint
 
       - name: Run Jest Test
-        run: npm test
+        run: npm test -- --runInBand

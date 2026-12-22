@@ -1,4 +1,4 @@
-import { buildCalls, instant, overview, readiness, Snapshot, vnDay } from './terminal.model';
+import { berthAvailability, buildCalls, instant, overview, readiness, Snapshot, vnDay } from './terminal.model';
 const empty = (): Snapshot => ({ voyages: [],documents: [],manifests: [],containers: [],states: [] });
 const voyage = { id: 'v1',vessel_name: 'SHIP A',voyage_number: '026E',etd: '2026-12-11T16:30:00Z',eta: '2026-12-13T03:00:00Z',version: 1,status: 'Scheduled' };
 const ready = { id: 'c1',export_booking_id: 'b1',voyage_id: 'v1',container_no: 'MSCU6639871',status: 'GateIn',active: true,gate_in_at: '2026-12-10T00:00Z',port_status: 'Accepted',customs_cleared: true,vgm_kg: 20000,seal_number: 'S1',visit_id: 'visit1',position_id: 'p1',visit_status: 'active',physical_status: 'in_yard',booking_status: 'GateIn' };
@@ -23,7 +23,10 @@ describe('Terminal daily overview and readiness', () => {
   });
   it('does not treat destination ETA as arrival at this terminal', () => {
     const calls = buildCalls({ ...empty(),voyages: [voyage] });
-    expect(overview(calls,'2026-12-13').arrivals).toHaveLength(0);
+    expect(calls[0].eta).toBeNull();
+    expect(overview(calls,'2026-12-10').arrivals).toHaveLength(0);
+    // From terminal ETD onward it is an overdue call, independently of destination ETA.
+    expect(overview(calls,'2026-12-12').arrivals).toHaveLength(1);
     expect(overview(calls,'2026-12-11').departures).toHaveLength(1);
   });
   it('groups matching voyage and manifest sources, retaining distinct ships with the same number', () => {
@@ -73,5 +76,34 @@ describe('Terminal daily overview and readiness', () => {
     expect(overview(calls,'2026-12-12').departures[0].exports).toHaveLength(1);
     expect(calls[0].exports[0].loadingStatus).toBe('DEPARTED');
     expect(overview(calls,'2026-12-13').departures).toHaveLength(0);
+  });
+  it('puts export-only calls on arrivals using terminal ETD when no local ETA exists', () => {
+    const calls = buildCalls({...empty(), voyages:[voyage], containers:[ready]});
+    const board = overview(calls,'2026-12-11');
+    expect(board.arrivals.map(c => c.key)).toEqual(['export:v1']);
+    expect(board.departures.map(c => c.key)).toEqual(['export:v1']);
+    expect(overview(calls,'2026-12-12').arrivals).toHaveLength(1);
+  });
+  it('carries unfinished import work forward and then exposes manual departure without exports or ETD', () => {
+    const data = {...empty(), manifests:[{id:'mi',payload:{vesselName:'IMPORT SHIP',voyageNumber:'I01',eta:'2026-12-10 08:00',direction:'IMPORT',containers:[{containerNumber:'I1',dischargeStatus:'PENDING'}]}}], states:[{call_key:'manifest:mi',arrived_at:'2026-12-10T02:00:00Z'}]};
+    let calls = buildCalls(data);
+    expect(overview(calls,'2026-12-12').arrivals).toHaveLength(1);
+    expect(overview(calls,'2026-12-12').departures).toHaveLength(0);
+    data.manifests[0].payload.containers[0].dischargeStatus = 'GATED_OUT';
+    calls = buildCalls(data);
+    expect(calls[0].counts.inYard).toBe(1);
+    expect(overview(calls,'2026-12-12').departures).toHaveLength(1);
+    data.states[0] = {...data.states[0], departed_at:'2026-12-12T02:00:00Z'} as any;
+    calls = buildCalls(data);
+    expect(overview(calls,'2026-12-12').departures).toHaveLength(1);
+    expect(overview(calls,'2026-12-13').arrivals).toHaveLength(0);
+    expect(overview(calls,'2026-12-13').departures).toHaveLength(0);
+  });
+  it('counts berth occupancy across days and releases a place only after departure', () => {
+    const calls = buildCalls({...empty(), documents:Array.from({length:6},(_,i)=>({doc_key:`d${i}`,data:{vesselName:`SHIP ${i}`,voyageNumber:'V01',eta:'2026-12-01',status:i<5?'BERTHED':'SCHEDULED'}}))});
+    expect(berthAvailability(calls)).toEqual({capacity:5,occupied:5,available:0});
+    expect(overview(calls,'2026-12-12').berths.occupied).toBe(5);
+    calls[0].departed = true;
+    expect(berthAvailability(calls)).toEqual({capacity:5,occupied:4,available:1});
   });
 });
