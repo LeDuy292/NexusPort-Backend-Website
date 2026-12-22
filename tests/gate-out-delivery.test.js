@@ -2,8 +2,46 @@
 
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
+
+// Bộ test này kiểm tra luồng xuất cổng; quy tắc "tài xế phải xác nhận đã đến" được giả lập là đã đạt.
+jest.mock('../src/modules/yard/gate-out-handover-guard', () => ({
+  assertDriverHandedOver: jest.fn().mockResolvedValue(undefined),
+  getDriverHandoverStatus: jest.fn().mockResolvedValue({ required: false, ready: true }),
+}));
+
+// Lưu phiếu EIR và hoàn tất xuất bãi cần đủ booking, lượt Gate In, khai báo và lượt bãi thật
+// (đã có test riêng, ví dụ pickup-eir-location.test.js). Ở đây giả lập đúng chuyển trạng thái của hai bước đó.
+jest.mock('../src/modules/yard/persist-yard-eir', () => ({
+  persistYardEir: jest.fn(async (request, input) => {
+    await request.reload();
+    if (Number(request.flow_step) < 3) {
+      throw Object.assign(new Error('Chưa hoàn tất nâng container để đối soát và phát hành EIR.'), { statusCode: 409 });
+    }
+    request.flow_step = 4;
+    request.status = 'READY_FOR_GATE_OUT';
+    request.seal_number = input.seal;
+    request.condition = input.condition;
+    request.note = `Đã phát hành phiếu kiểm tra EIR ${input.reference}.`;
+    await request.save();
+    return { receipt: { id: '00000000-0000-4000-8000-000000000001', reference_no: input.reference }, payload: { grossWeightKg: 26500, blNumber: null }, deliveryOrder: null };
+  }),
+}));
+jest.mock('../src/modules/yard/prepare-yard-exit', () => ({
+  prepareYardExit: jest.fn(async (request, input) => {
+    await request.reload();
+    if (request.status !== 'READY_FOR_GATE_OUT' || Number(request.flow_step) < 4) {
+      throw Object.assign(new Error('Chưa hoàn tất nâng container và phát hành EIR để chuẩn bị ra cổng.'), { statusCode: 409 });
+    }
+    request.status = 'COMPLETED';
+    request.flow_step = 5;
+    await request.save();
+    return { success: true, data: { containerId: request.container_id, status: 'READY_FOR_GATE_OUT', passageConfirmed: false, eirReferenceNo: input.eirReferenceNo } };
+  }),
+}));
+
 const gateOutDeliveryService = require('../src/modules/yard/gate-out-delivery.service');
 const { YardGateOutRequest } = require('../src/models/YardGateOutRequest');
+const { sequelize } = require('../src/config/database');
 
 describe('Gate-Out Delivery & e-EIR Flow (Giao container tại cổng ra)', () => {
   let testContId;
@@ -47,11 +85,27 @@ describe('Gate-Out Delivery & e-EIR Flow (Giao container tại cổng ra)', () =
       condition: 'Tốt (Không Hư Hỏng)',
       requested_time: '16:30',
     });
+
+    // Đơn dịch vụ ePort của container test đã thanh toán (điều kiện thanh toán khi ra cổng).
+    // Lịch sử đơn dịch vụ chỉ được ghi thêm, không xóa được, nên giả lập câu tra cứu thay vì tạo đơn thật.
+    const realQuery = sequelize.query.bind(sequelize);
+    jest.spyOn(sequelize, 'query').mockImplementation((sql, options) => {
+      if (typeof sql === 'string' && sql.includes('eport_service_order_states os') && sql.includes('payment_status AS "paymentStatus"')
+          && options?.replacements?.cont === testContId) {
+        return Promise.resolve([{ paymentStatus: 'PAID' }]);
+      }
+      return realQuery(sql, options);
+    });
   });
 
   afterAll(async () => {
+    jest.restoreAllMocks();
     if (createdReq?.id) {
       await YardGateOutRequest.destroy({ where: { id: createdReq.id } }).catch(() => {});
+    }
+    for (const table of ['eir_transactions', 'cargo_notifications']) {
+      const col = table === 'eir_transactions' ? `raw_payload->>'containerNumber'` : `data->>'containerNo'`;
+      await sequelize.query(`DELETE FROM ${table} WHERE ${col} = :no`, { replacements: { no: testContId } }).catch(() => {});
     }
   });
 
@@ -107,6 +161,11 @@ describe('Gate-Out Delivery & e-EIR Flow (Giao container tại cổng ra)', () =
 
   describe('2. Lập EIR điện tử hướng ra (Issue Gate-Out e-EIR)', () => {
     it('Phát hành thành công phiếu e-EIR bất biến kèm ghi nhận hư hỏng vỏ (nếu có)', async () => {
+      // Điều kiện mới: chỉ phát hành EIR sau khi đã nâng container (bước 3)
+      createdReq.flow_step = 3;
+      createdReq.status = 'IN_PROGRESS';
+      await createdReq.save();
+
       const damageDetails = [
         { face: 'Cửa container', severity: 'Vừa', description: 'Móp cạnh cửa bên phải 15cm', photoUrl: 'https://cdn.nexusport.io.vn/photos/dmg-door-01.jpg' }
       ];
@@ -129,9 +188,8 @@ describe('Gate-Out Delivery & e-EIR Flow (Giao container tại cổng ra)', () =
       expect(res.eir.hasDamage).toBe(true);
       expect(res.eir.qrData).toContain('NXP-EIR|');
 
-      // Kiểm tra slot bãi đã được giải phóng sang Available
+      // Ô bãi chỉ được giải phóng khi hoàn tất xuất bãi, không phải lúc phát hành EIR
       const reloaded = await YardGateOutRequest.findByPk(createdReq.id);
-      expect(reloaded.slot_status).toBe('Available');
       expect(reloaded.status).toBe('READY_FOR_GATE_OUT');
       expect(reloaded.flow_step).toBe(4);
     });
@@ -167,9 +225,10 @@ describe('Gate-Out Delivery & e-EIR Flow (Giao container tại cổng ra)', () =
   });
 
   describe('4. Xác nhận xuất cổng & Quy tắc một container chỉ giao một lần', () => {
-    it('Ghi nhận giờ ra cổng, chốt lưu bãi, xuất hóa đơn và nhắc trả vỏ về depot', async () => {
-      // Đặt lại status để test xuất cổng thành công
+    it('Hoàn tất giao nhận tại bãi; chuyến chỉ kết thúc khi xe qua cổng ra thực tế', async () => {
+      // Đặt lại trạng thái sau phiếu EIR để test xuất bãi thành công
       createdReq.status = 'READY_FOR_GATE_OUT';
+      createdReq.flow_step = 4;
       await createdReq.save();
 
       const res = await gateOutDeliveryService.confirmGateOutExit({
@@ -179,9 +238,8 @@ describe('Gate-Out Delivery & e-EIR Flow (Giao container tại cổng ra)', () =
       });
 
       expect(res.success).toBe(true);
-      expect(res.data.status).toBe('COMPLETED');
-      expect(res.data.invoice).toBeDefined();
-      expect(res.data.emptyReturnReminder.depotName).toContain('Tiên Sa');
+      // Hóa đơn lưu bãi và nhắc trả vỏ phát sinh ở Gate Out thực tế, không phải lúc bãi hoàn tất
+      expect(res.data.passageConfirmed).toBe(false);
 
       const reloaded = await YardGateOutRequest.findByPk(createdReq.id);
       expect(reloaded.status).toBe('COMPLETED');
