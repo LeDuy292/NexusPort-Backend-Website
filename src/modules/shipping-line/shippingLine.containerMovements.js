@@ -74,7 +74,8 @@ async function getContainerMovements(actor) {
            LEFT JOIN LATERAL (
              SELECT cv.id, cv.started_at, cv.completed_at, cv.visit_status
                FROM container_visits cv
-              WHERE cv.container_id = c.id AND cv.movement_type = 'vessel_discharge'
+              -- Hạ cont thủ công (manual-putdown) tạo lượt lưu bãi không ghi movement_type: vẫn là cont đã dỡ hạ bãi
+              WHERE cv.container_id = c.id AND (cv.movement_type = 'vessel_discharge' OR cv.movement_type IS NULL)
                 AND cv.started_at IS NOT NULL AND cv.visit_status <> 'canceled'
               ORDER BY cv.started_at DESC LIMIT 1) v ON true
           WHERE (:all OR s.shipping_line_id = ${MY_LINE} OR s.line_user_id IN ${PEERS})
