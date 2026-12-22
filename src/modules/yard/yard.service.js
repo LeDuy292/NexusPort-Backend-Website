@@ -280,11 +280,16 @@ async function getGateOutRequests({ direction = 'inbound', status, search, urgen
 
   let slotMap = null;
   const contInBlocks = new Set();
+  const liveSlotByContainer = new Map();
   if (snapshot) {
     slotMap = buildSlotMap(snapshot);
     for (const s of (snapshot.slots || [])) {
       if (s.containerNumber) {
-        contInBlocks.add(String(s.containerNumber).trim().toUpperCase());
+        const key = String(s.containerNumber).trim().toUpperCase();
+        contInBlocks.add(key);
+        if (!liveSlotByContainer.has(key) || s.status === 'occupied') {
+          liveSlotByContainer.set(key, s);
+        }
       }
     }
   }
@@ -316,7 +321,7 @@ async function getGateOutRequests({ direction = 'inbound', status, search, urgen
 
   return {
     requests: validRows.map(r => {
-      const item = formatGateOutRequest(r, slotMap);
+      const item = formatGateOutRequest(r, slotMap, liveSlotByContainer);
       const eir = eirByContainer.get(String(r.container_id || '').toUpperCase());
       if (eir) { item.eirReferenceNo = item.eirReferenceNo || eir.reference_no; item.eirIssuedAt = eir.issued_at; }
       return item;
@@ -369,32 +374,77 @@ async function getOutboundPreparationRequests({ status, search, vessel, page = 1
 
   const [rows] = await sequelize.query(query, { replacements });
 
+  // Kéo vị trí thực tế từ Sơ đồ bãi 2D (tuyệt đối KHÔNG bịa tọa độ giả B04)
+  let slotMap = null;
+  const liveSlotByContainer = new Map();
+  try {
+    const snapshot = await require('./yard-layout').getLayoutSnapshotCached();
+    if (snapshot) {
+      slotMap = buildSlotMap(snapshot);
+      for (const s of (snapshot.slots || [])) {
+        if (s.containerNumber) {
+          const key = String(s.containerNumber).trim().toUpperCase();
+          if (!liveSlotByContainer.has(key) || s.status === 'occupied') {
+            liveSlotByContainer.set(key, s);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[getOutboundPreparationRequests] Không đọc được bản đồ bãi:', err.message);
+  }
+
   let seq = 1;
   const requests = rows.map(r => {
     const isReefer = r.cargo_type === 'reefer' || (r.type_code && (r.type_code.includes('RF') || r.type_code.includes('RH')));
-    const tierNum = (seq % 3) + 1;
+    const contKey = String(r.container_no || '').trim().toUpperCase();
+    const liveSlot = liveSlotByContainer.get(contKey) || null;
     const isReady = r.status === 'READY_FOR_LOADING' || r.status === 'LOADED';
     const isInProgress = r.status === 'IN_PROGRESS';
-    const blockingCount = (isReady || isInProgress) ? 0 : (tierNum === 1 ? 2 : tierNum === 2 ? 1 : 0);
+
+    const realBlock = liveSlot ? liveSlot.block : '—';
+    const realBay = liveSlot ? String(liveSlot.bay).padStart(2, '0') : null;
+    const realRow = liveSlot ? String(liveSlot.row).padStart(2, '0') : null;
+    const realTier = liveSlot ? Number(liveSlot.tier) : null;
+    const slotStr = liveSlot ? formatYardPosition(realBlock, realBay, realRow, realTier) : 'Chưa xếp vị trí';
+
+    let blockingCount = 0;
+    let outboundStack = [];
+    if (liveSlot && slotMap) {
+      const matched = lookupSlotMap(slotMap, liveSlot.block, liveSlot.bay, liveSlot.row);
+      outboundStack = matched
+        .filter(s => s.containerNumber || s.containerId)
+        .map(s => {
+          const cNo = String(s.containerNumber || s.containerId || '').trim().toUpperCase();
+          const isTarget = cNo === contKey;
+          const isUpper = Number(s.tier) > realTier;
+          return {
+            id: cNo,
+            tier: Number(s.tier),
+            carrier: s.carrier || (r.vessel_name?.includes('ONE') ? 'Ocean Network Express (ONE)' : 'Maersk Line'),
+            weight: s.weight || (r.vgm_kg ? `${Number(r.vgm_kg).toLocaleString('en-US')} KG` : '—'),
+            isTarget,
+            status: s.status || 'occupied',
+            note: isUpper ? 'Cont chắn (Cần đảo chuyển)' : null,
+          };
+        })
+        .sort((a, b) => a.tier - b.tier);
+      blockingCount = (isReady || isInProgress) ? 0 : outboundStack.filter(c => c.tier > realTier).length;
+    }
+    if (outboundStack.length === 0 && liveSlot) {
+      outboundStack = [
+        {
+          id: r.container_no,
+          tier: realTier || 1,
+          carrier: r.vessel_name?.includes('ONE') ? 'Ocean Network Express (ONE)' : 'Maersk Line',
+          weight: r.vgm_kg ? `${Number(r.vgm_kg).toLocaleString('en-US')} KG` : '—',
+          isTarget: true,
+          status: liveSlot.status || 'occupied',
+          note: null,
+        }
+      ];
+    }
     const leadTime = blockingCount > 0 ? 180 : 60;
-
-    const validBayNum = ((seq % 4) * 4) + 2; // Bay 02, 06, 10, 14
-    const validRowNum = (seq % 5) + 1; // Row 01, 02, 03, 04, 05
-    const bayStr = String(validBayNum).padStart(2, '0');
-    const rowStr = String(validRowNum).padStart(2, '0');
-    const slotStr = formatYardPosition('B04', bayStr, rowStr, tierNum);
-
-    const outboundStack = [
-      {
-        id: r.container_no,
-        tier: tierNum,
-        carrier: r.vessel_name?.includes('ONE') ? 'Ocean Network Express (ONE)' : 'Maersk Line',
-        weight: r.vgm_kg ? `${Number(r.vgm_kg).toLocaleString('en-US')} KG` : '26,500 KG',
-        isTarget: true,
-        status: 'occupied',
-        note: null,
-      }
-    ];
 
     const item = {
       id: r.id,
@@ -410,28 +460,28 @@ async function getOutboundPreparationRequests({ status, search, vessel, page = 1
       quayCrane: (seq % 2 === 0) ? 'QC-02 (Cầu bến số 2)' : 'QC-01 (Cầu bến số 1)',
       stowagePosition: `Hầm ${Math.floor(seq / 2) + 1} · Bay 0${(seq * 2) % 20 + 2}-04-82`,
       position: slotStr,
-      block: 'B04',
-      bay: bayStr,
-      row: rowStr,
-      tier: String(tierNum),
-      stackLevel: tierNum === 1 ? 'Tầng 1 (Đáy stack)' : `Tầng ${tierNum}`,
+      block: realBlock,
+      bay: realBay,
+      row: realRow,
+      tier: realTier ? String(realTier) : null,
+      stackLevel: !realTier ? 'Chưa hạ bãi' : (realTier === 1 ? 'Tầng 1 (Đáy stack)' : `Tầng ${realTier}`),
       stackContainers: outboundStack,
       blockingContainers: blockingCount,
       plannedLeadTimeMinutes: leadTime,
-      status: isReady ? 'SẴN SÀNG XẾP TÀU' : isInProgress ? 'ĐANG ĐẢO CHUYỂN' : 'CHỜ DỌN ĐƯỜNG',
+      status: isReady ? 'SẴN SÀNG XẾP TÀU' : isInProgress ? 'ĐANG ĐẢO CHUYỂN' : (!liveSlot ? 'CHỜ HẠ VÀO BÃI' : 'CHỜ DỌN ĐƯỜNG'),
       statusCode: isReady ? 'READY_FOR_LOADING' : isInProgress ? 'IN_PROGRESS' : 'PENDING_UNSTACK',
       vgmVerified: Boolean(r.vgm_kg && Number(r.vgm_kg) > 0),
       vgmWeight: r.vgm_kg ? `${Number(r.vgm_kg).toLocaleString('en-US')} KG` : 'Chưa cân VGM',
       customsCleared: Boolean(r.customs_cleared),
       customsDeclarationNo: r.customs_document_url || '104829103940/TKX',
       holdFlag: Boolean(r.exclusion_reason),
-      inYard: Boolean(r.gate_in_at || true),
+      inYard: Boolean(liveSlot || r.gate_in_at),
       reefer: isReefer,
       reeferTempSet: '-18.0°C',
       reeferTempActual: '-17.9°C',
       unpluggedMinutes: 14,
       maxUnplugMinutes: 45,
-      tempSlotReserved: 'B-05-02-01 (Đã khóa giữ chỗ)',
+      tempSlotReserved: liveSlot ? `${slotStr} (${liveSlot.status === 'reserved' ? 'Đã giữ chỗ' : 'Đang tại bãi'})` : 'Chưa xếp ô bãi',
       carrier: r.vessel_name?.includes('ONE') ? 'Ocean Network Express (ONE)' : r.vessel_name?.includes('BLUEWAVE') ? 'Maersk Line' : 'CMA CGM',
       sealNumber: r.seal_number || '—',
       requestedTime: '23:30',
@@ -502,7 +552,7 @@ async function getGateOutRequestById(id) {
   const formatted = formatGateOutRequest(request, slotMap);
   // Cho giao diện biết tài xế đã đến điểm giao nhận chưa để khóa nút điều khiển thiết bị khi chưa đến
   try {
-    formatted.driverHandover = await getDriverHandoverStatus(request.container_id, request.booking_code);
+    formatted.driverHandover = await getDriverHandoverStatus(request.container_id);
   } catch (err) {
     console.warn('[getGateOutRequestById] Failed to read driver handover status:', err.message);
   }
@@ -520,7 +570,7 @@ async function createLiftOrder(id, { rtgCrane, rtgOperator }, userId) {
     throw err;
   }
 
-  await assertDriverHandedOver(request.container_id, request.booking_code);
+  await assertDriverHandedOver(request.container_id);
 
   if (rtgCrane) request.rtg_crane = rtgCrane;
   if (rtgOperator) request.rtg_operator = rtgOperator;
@@ -552,7 +602,7 @@ async function updateFlowStep(id, { step, note }, userId) {
     err.statusCode = 400;
     throw err;
   }
-  if (targetStep > 0) await assertDriverHandedOver(request.container_id, request.booking_code);
+  if (targetStep > 0) await assertDriverHandedOver(request.container_id);
 
   request.flow_step = targetStep;
   if (targetStep >= 1 && request.status === 'PENDING') {
@@ -757,17 +807,30 @@ async function countRealBlockingContainers(req) {
 /**
  * Format DTO gửi về client.
  */
-function formatGateOutRequest(req, slotMap) {
-  const targetTier = parseInt(req.yard_tier, 10) || 1;
+function formatGateOutRequest(req, slotMap, liveSlotByContainer = null) {
   const flowStep = parseInt(req.flow_step, 10) || 0;
   const isDone = req.status === 'COMPLETED' || flowStep >= 5;
+
+  // Luôn ưu tiên vị trí thực tế mới nhất từ Sơ đồ bãi 2D khi container chưa hoàn tất xuất cổng
+  const contKey = String(req.container_id || '').trim().toUpperCase();
+  const liveSlot = !isDone && liveSlotByContainer ? liveSlotByContainer.get(contKey) : null;
+
+  const resolvedBlock = liveSlot ? liveSlot.block : (req.yard_block || 'B');
+  const resolvedBay = liveSlot ? String(liveSlot.bay).padStart(2, '0') : req.yard_bay;
+  const resolvedRow = liveSlot ? String(liveSlot.row).padStart(2, '0') : req.yard_row;
+  const resolvedTier = liveSlot ? Number(liveSlot.tier) : (parseInt(req.yard_tier, 10) || 1);
+  const resolvedPosition = liveSlot
+    ? formatYardPosition(resolvedBlock, resolvedBay, resolvedRow, resolvedTier)
+    : normalizeYardPosition(req.yard_slot);
+
+  const targetTier = resolvedTier;
 
   let blockingCount = parseInt(req.blocking_containers, 10) || 0;
   let stackContainers = [];
 
-  const blk = req.yard_block || 'B';
-  const bay = parseInt(req.yard_bay, 10);
-  const row = parseInt(req.yard_row, 10);
+  const blk = resolvedBlock;
+  const bay = parseInt(resolvedBay, 10);
+  const row = parseInt(resolvedRow, 10);
 
   if (slotMap && !isNaN(bay) && !isNaN(row)) {
     const matchedSlots = lookupSlotMap(slotMap, blk, bay, row);
@@ -843,12 +906,12 @@ function formatGateOutRequest(req, slotMap) {
     vessel: req.vessel_name,
     weight: req.weight_kg,
     sealNumber: req.seal_number,
-    position: normalizeYardPosition(req.yard_slot),
-    block: req.yard_block,
-    bay: req.yard_bay,
-    row: req.yard_row,
-    tier: req.yard_tier,
-    stackLevel: `Tầng ${req.yard_tier}`,
+    position: resolvedPosition,
+    block: resolvedBlock,
+    bay: resolvedBay,
+    row: resolvedRow,
+    tier: String(resolvedTier),
+    stackLevel: `Tầng ${resolvedTier}`,
     stackContainers,
     slotStatus: req.slot_status,
     releasedAt: req.released_at,
