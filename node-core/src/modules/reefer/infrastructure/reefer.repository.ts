@@ -91,11 +91,21 @@ export class ReeferRepository {
         ct.category AS container_category,
         rpr.id AS pending_request_id,
         rpr.target_temperature,
-        rpr.temp_tolerance
+        rpr.temp_tolerance,
+        pos.slot_id,
+        concat_ws('.', yb.code, lpad(ys.bay::text, 2, '0'), lpad(ys.row_no::text, 2, '0'), ys.tier::text) AS slot_code,
+        rp.id AS slot_plug_id,
+        rp.plug_code AS slot_plug_code,
+        rp.usage_status AS slot_plug_usage_status
       FROM public.containers c
       LEFT JOIN public.container_types ct ON c.container_type_id = ct.id
       LEFT JOIN public.reefer_power_requests rpr 
         ON c.id = rpr.container_id AND rpr.status = 'PENDING_ASSIGNMENT'
+      -- Chỉ container đã hạ bãi (có vị trí hiện tại) mới được cấp điện
+      JOIN public.container_positions pos ON pos.container_id = c.id AND pos.is_current AND pos.removed_at IS NULL
+      JOIN public.yard_slots ys ON ys.id = pos.slot_id
+      JOIN public.yard_blocks yb ON yb.id = ys.block_id
+      LEFT JOIN public.reefer_plugs rp ON rp.slot_id = pos.slot_id
       WHERE c.left_at IS NULL
         AND c.status::text NOT IN ('departed', 'gate_out', 'cancelled')
         AND (
@@ -575,7 +585,7 @@ export class ReeferRepository {
 
       // 1. Kiểm tra ổ cắm có sẵn sàng và healthy không (FOR UPDATE chống race condition)
       const plugRes = await client.query(`
-        SELECT id, plug_code, usage_status, technical_status 
+        SELECT id, plug_code, usage_status, technical_status, slot_id
         FROM public.reefer_plugs 
         WHERE id = $1 FOR UPDATE;
       `, [data.plug_id]);
@@ -610,6 +620,25 @@ export class ReeferRepository {
 
       if (!isReefer) {
         throw new Error(`Container ${cont.container_no} là container hàng khô (${cont.type_code || 'Dry'}), không thể cấp điện container lạnh.`);
+      }
+
+      // 2b. Chỉ cấp điện sau khi container đã hạ bãi, và đúng ổ cắm của ô container đang nằm
+      const posRes = await client.query(`
+        SELECT pos.slot_id,
+               concat_ws('.', yb.code, lpad(ys.bay::text, 2, '0'), lpad(ys.row_no::text, 2, '0'), ys.tier::text) AS slot_code
+        FROM public.container_positions pos
+        JOIN public.yard_slots ys ON ys.id = pos.slot_id
+        JOIN public.yard_blocks yb ON yb.id = ys.block_id
+        WHERE pos.container_id = $1 AND pos.is_current AND pos.removed_at IS NULL
+        ORDER BY pos.placed_at DESC
+        LIMIT 1;
+      `, [data.container_id]);
+      if (posRes.rows.length === 0) {
+        throw new Error(`Container ${cont.container_no} chưa được hạ vào bãi. Hãy hạ container vào ô có ổ cắm điện trước khi cấp điện.`);
+      }
+      const currentSlot = posRes.rows[0];
+      if (plug.slot_id && plug.slot_id !== currentSlot.slot_id) {
+        throw new Error(`Ổ cắm ${plug.plug_code} không thuộc ô ${currentSlot.slot_code} nơi container ${cont.container_no} đang nằm. Hãy chọn ổ cắm của ô này, hoặc dời container sang ô của ổ cắm.`);
       }
 
       // 3. Kiểm tra container đã có phiên cấp điện nào đang chạy / chờ không
@@ -1112,14 +1141,27 @@ export class ReeferRepository {
    * Lịch sử nhiệt độ của một session
    */
   async getTemperatureHistory(sessionId: string): Promise<ReeferTemperatureRecord[]> {
+    // Bản ghi chi tiết (24 giờ gần nhất và các lần bất thường) + 1 điểm trung bình mỗi giờ cho dữ liệu cũ hơn
     const res = await query(`
-      SELECT 
-        rtr.*,
-        u.username AS recorder_name
-      FROM public.reefer_temperature_records rtr
-      LEFT JOIN public.users u ON rtr.recorded_by = u.id
-      WHERE rtr.session_id = $1
-      ORDER BY rtr.recorded_at ASC;
+      SELECT * FROM (
+        SELECT
+          rtr.id, rtr.session_id, rtr.supply_temperature, rtr.return_temperature, rtr.temperature_unit,
+          rtr.ambient_temperature, rtr.data_source::text AS data_source, rtr.is_abnormal, rtr.recorded_by,
+          rtr.device_id, rtr.notes, rtr.recorded_at, u.username AS recorder_name, FALSE AS is_aggregate,
+          NULL::int AS samples, NULL::numeric AS min_return, NULL::numeric AS max_return
+        FROM public.reefer_temperature_records rtr
+        LEFT JOIN public.users u ON rtr.recorded_by = u.id
+        WHERE rtr.session_id = $1
+        UNION ALL
+        SELECT
+          NULL::uuid, h.session_id, h.avg_supply, h.avg_return, h.temperature_unit,
+          h.avg_ambient, 'HOURLY_AVERAGE', FALSE, NULL::uuid,
+          NULL, 'Trung bình ' || h.samples || ' lần đo trong giờ (thấp nhất ' || h.min_return || ', cao nhất ' || h.max_return || ')',
+          h.bucket_start, NULL, TRUE, h.samples, h.min_return, h.max_return
+        FROM public.reefer_temperature_hourly h
+        WHERE h.session_id = $1
+      ) t
+      ORDER BY recorded_at ASC;
     `, [sessionId]);
     return res.rows;
   }

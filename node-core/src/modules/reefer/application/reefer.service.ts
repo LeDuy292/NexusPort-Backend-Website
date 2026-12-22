@@ -143,19 +143,22 @@ export class ReeferService {
     try {
       let plugId = data.plug_id;
       if (!plugId) {
-        // Tự động tìm máy cấp điện sẵn sàng trong bãi đông lạnh
-        const availablePlugs = await this.repository.getPlugs({
-          usage_status: 'AVAILABLE',
-          technical_status: 'HEALTHY'
-        });
-        if (!availablePlugs || availablePlugs.length === 0) {
-          throw new AppError('Không còn máy/ổ cấp điện nào còn trống trong kho đông lạnh.', 400);
+        // Ổ cắm gắn cố định với ô bãi: dùng ổ của ô container đang nằm
+        const eligible = (await this.repository.getEligibleContainers()).find((c: any) => c.id === data.container_id);
+        if (!eligible) {
+          throw new AppError('Container chưa được hạ vào bãi hoặc đã có phiên cấp điện. Hãy hạ container vào ô có ổ cắm điện trước.', 400);
         }
-        plugId = availablePlugs[0].id;
+        if (!eligible.slot_plug_id) {
+          throw new AppError(`Ô ${eligible.slot_code} không có ổ cắm điện. Hãy dời container sang khu cont lạnh.`, 400);
+        }
+        if (eligible.slot_plug_usage_status !== 'AVAILABLE') {
+          throw new AppError(`Ổ cắm ${eligible.slot_plug_code} của ô ${eligible.slot_code} đang được dùng hoặc giữ chỗ.`, 400);
+        }
+        plugId = String(eligible.slot_plug_id);
       }
       return await this.repository.assignPlugToContainer({
         ...data,
-        plug_id: plugId
+        plug_id: plugId as string
       });
     } catch (err: any) {
       throw new AppError(err.message, 400);
