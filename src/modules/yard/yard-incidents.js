@@ -106,7 +106,7 @@ async function sign(row) {
   };
 }
 
-async function createReport(user, body = {}) {
+async function createReport(user, body = {}, { assessDamage = true } = {}) {
   await ensureTable();
   const type = clean(body.type, 200);
   const location = clean(body.location, 200);
@@ -169,7 +169,7 @@ async function createReport(user, body = {}) {
   // Nếu là báo cáo hư hỏng container thuộc chiều nhập (pickup) -> tự động tính phí hư hỏng & gửi về Transport Company thanh toán
   let damageCharge = null;
   try {
-    damageCharge = await require('./yard-shifting-charges').createDamageChargeForIncident(row);
+    damageCharge = assessDamage ? await require('./yard-shifting-charges').createDamageChargeForIncident(row) : null;
   } catch (err) {
     console.warn('[YardIncident] Không tạo được phí hư hỏng container:', err.message);
   }

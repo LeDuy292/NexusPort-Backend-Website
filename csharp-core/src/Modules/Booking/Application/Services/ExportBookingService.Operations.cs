@@ -192,8 +192,8 @@ public sealed partial class ExportBookingService
         else if(request.EventType=="VoyageDeparted")
         {
             Require(S(v,"status")=="Loading","Status","Chuyến chưa ở trạng thái đang xếp tàu.");
-            var remaining=await Rows("SELECT jsonb_build_object('id',e.id)::text AS \"Value\" FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id WHERE b.voyage_id=@p0 AND e.status NOT IN ('Loaded','Excluded','Rolled') LIMIT 1",ct,id);
-            Require(remaining.Count==0,"Containers","Còn container giữ lại chưa xếp tàu; cần hoàn tất hoặc xử lý rớt tàu trước khi rời cầu.");
+            var remaining=await Rows("SELECT jsonb_build_object('id',e.id)::text AS \"Value\" FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id WHERE b.voyage_id=@p0 AND e.status<>'Loaded' AND e.departure_outcome IS NULL LIMIT 1",ct,id);
+            Require(remaining.Count==0,"Containers","Còn container chưa xếp tàu; cần xác nhận popup đối soát tại Điều độ tàu & bãi trước khi rời cảng.");
             var lastLoading=await Rows("""
                 SELECT jsonb_build_object('at',max(at))::text AS "Value" FROM (
                   SELECT e.loaded_at AS at FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id WHERE b.voyage_id=@p0

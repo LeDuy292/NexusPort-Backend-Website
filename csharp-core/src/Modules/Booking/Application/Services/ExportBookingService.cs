@@ -150,6 +150,7 @@ public sealed partial class ExportBookingService
         e.seal_number AS "sealNumber",e.vgm_kg AS "vgmKg",e.cargo_type AS "cargoType",e.target_temperature AS "targetTemperature",
         e.un_number AS "unNumber",e.dg_class AS "dgClass",e.customs_document_url AS "customsDocumentUrl",e.customs_cleared AS "customsCleared",
         e.status,e.gate_in_at AS "gateInAt",e.loaded_at AS "loadedAt",e.exclusion_reason AS "exclusionReason",
+        e.departure_outcome AS "departureOutcome",e.departure_recorded_at AS "departureRecordedAt",
         EXISTS(SELECT 1 FROM export_gate_links h WHERE h.export_container_id=e.id) AS "hasGateHistory",
         (SELECT l.gate_booking_id FROM export_gate_links l JOIN bookings g ON g.id=l.gate_booking_id WHERE l.export_container_id=e.id AND g.status::text NOT IN ('canceled','rejected','expired') ORDER BY l.created_at DESC LIMIT 1) AS "gateBookingId"
         FROM export_booking_containers e WHERE export_booking_id=@p0 ORDER BY e.container_no) x

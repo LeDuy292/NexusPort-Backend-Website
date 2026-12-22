@@ -3,9 +3,9 @@ import { isDeepStrictEqual } from 'util';
 import { PoolClient } from 'pg';
 import { getClient } from '../../infrastructure/database/db';
 import { ConflictError, NotFoundError, ValidationError } from '../../shared/errors/app-error';
-import { berthAvailability, buildCalls, Document, overview, Snapshot } from './terminal.model';
+import { berthAvailability, buildCalls, departureSummary, Document, overview, Snapshot } from './terminal.model';
 
-export type TerminalAction = { requestId: string; callKey: string; expectedVersion: number; action: 'arrive'|'load'|'exclude'|'depart'|'receive'; containerIds: string[]; reason: string };
+export type TerminalAction = { requestId: string; callKey: string; expectedVersion: number; action: 'arrive'|'load'|'exclude'|'depart'|'receive'; containerIds: string[]; reason: string; departureAcknowledgement?: ReturnType<typeof departureSummary> };
 export class TerminalOperationsService {
   private overviewReads = new Map<string, { expires: number; promise: Promise<any> }>();
   constructor(private connect = getClient) {}
@@ -17,7 +17,8 @@ export class TerminalOperationsService {
       'SELECT * FROM terminal_vessel_calls',
       summary ? `SELECT e.id,e.export_booking_id,e.container_no,e.status,e.active,b.voyage_id
         FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
-        WHERE b.status NOT IN ('Cancelled','Rejected') ORDER BY e.container_no,e.id` : `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
+        WHERE b.status NOT IN ('Cancelled','Rejected') OR e.departure_outcome IS NOT NULL ORDER BY e.container_no,e.id` : `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
+      export_departure_at_port(e.id) AS received_at_port,
       c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot
       FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
       JOIN containers c ON c.id=e.container_id
@@ -30,7 +31,7 @@ export class TerminalOperationsService {
         LEFT JOIN yard_slots s ON s.id=p.slot_id LEFT JOIN yard_blocks block ON block.id=s.block_id
         WHERE l.export_container_id=e.id ORDER BY p.placed_at DESC NULLS LAST,visit.started_at DESC LIMIT 1
       ) evidence ON true
-      WHERE b.status NOT IN ('Cancelled','Rejected') ORDER BY e.container_no,e.id`];
+      WHERE b.status NOT IN ('Cancelled','Rejected') OR e.departure_outcome IS NOT NULL ORDER BY e.container_no,e.id`];
     const results = await client.query(statements.join(';\n')) as unknown as { rows: Document[] }[];
     return { voyages: results[0].rows, documents: results[1].rows, manifests: results[2].rows, states: results[3].rows, containers: results[4].rows };
   }
@@ -74,6 +75,7 @@ export class TerminalOperationsService {
     } finally { client.release(); }
   }
   async act(input: TerminalAction, actor: string) {
+    if (input.action === 'exclude') throw new ValidationError('Tính năng không xếp từng container đã được bỏ. Đối soát container khi xác nhận tàu rời cảng.');
     this.overviewReads.clear();
     const client = await this.connect();
     try {
@@ -92,6 +94,13 @@ export class TerminalOperationsService {
       }
       let call = await this.find(client, input.callKey);
       if (call.exportVoyageId) {
+        // Entry receipt already locks its transport booking before touching the
+        // export source. Preserve that order when departure cancels late trucks.
+        if (input.action === 'depart') await client.query(`SELECT g.id FROM bookings g WHERE g.id IN (
+          SELECT a.gate_booking_id FROM export_transport_links a JOIN export_booking_containers e ON e.id=a.export_container_id
+            JOIN export_bookings b ON b.id=e.export_booking_id WHERE b.voyage_id=$1
+          UNION SELECT a.gate_booking_id FROM export_gate_links a JOIN export_booking_containers e ON e.id=a.export_container_id
+            JOIN export_bookings b ON b.id=e.export_booking_id WHERE b.voyage_id=$1) ORDER BY g.id FOR UPDATE`,[call.exportVoyageId]);
         // Existing export operations lock booking then voyage; preserve that order.
         await client.query('SELECT id FROM export_bookings WHERE voyage_id=$1 ORDER BY id FOR UPDATE', [call.exportVoyageId]);
         await client.query('SELECT id FROM export_voyages WHERE id=$1 FOR UPDATE', [call.exportVoyageId]);
@@ -112,9 +121,9 @@ export class TerminalOperationsService {
         await client.query('UPDATE terminal_vessel_calls SET arrived_at=now(),arrived_by=$2 WHERE call_key=$1', [call.key, actor]);
         await this.syncVoyage(client, call, 'BERTHED', 'ata');
       } else {
-        if (!call.arrived && !['exclude','receive'].includes(input.action)) throw new ValidationError('Cần xác nhận tàu cập cảng trước.');
+        if (!call.arrived && input.action !== 'receive') throw new ValidationError('Cần xác nhận tàu cập cảng trước.');
         if (input.action === 'load' && !call.loadingAllowed) throw new ConflictError('Cần hoàn tất dỡ toàn bộ container nhập trước khi xếp hàng xuất.');
-        if (input.action === 'load' || input.action === 'exclude' || input.action === 'receive') {
+        if (input.action === 'load' || input.action === 'receive') {
           const selected = input.containerIds.map(id => call.exports.find((c: Document) => c.id === id));
           if (!selected.length || selected.some(c => !c)) throw new ValidationError('Danh sách container không thuộc chuyến này.');
           if (new Set(input.containerIds).size !== input.containerIds.length) throw new ValidationError('Container bị chọn trùng.');
@@ -129,21 +138,19 @@ export class TerminalOperationsService {
             const blocked = selected.filter(c => c.blockedReason);
             if (blocked.length) throw new ConflictError(blocked.map(c => `${c.containerNumber}: ${c.blockedReason}`).join('; '));
             await this.load(client, call, selected, actor);
-          } else {
-            if (input.reason.trim().length < 3) throw new ValidationError('Nhập lý do không xếp chuyến này.');
-            if (selected.some(c => !c.active || ['Loaded','Excluded','Rolled'].includes(c.status))) throw new ConflictError('Chỉ loại container chưa lên tàu và đang thuộc kế hoạch.');
-            await client.query(`UPDATE export_booking_containers SET status='Excluded',active=false,exclusion_reason=$2 WHERE id=ANY($1::uuid[])`, [input.containerIds, input.reason]);
-            // Keep the physical container, its position and yard visit intact.
-            await client.query(`UPDATE export_source_reservations r SET active=false FROM export_booking_containers e WHERE e.id=ANY($1::uuid[]) AND r.export_booking_id=e.export_booking_id AND r.container_id=e.container_id`, [input.containerIds]);
-            await client.query(`UPDATE export_bookings b SET status=CASE WHEN EXISTS(SELECT 1 FROM export_booking_containers e WHERE e.export_booking_id=b.id AND e.status='Loaded') AND NOT EXISTS(SELECT 1 FROM export_booking_containers e WHERE e.export_booking_id=b.id AND e.status NOT IN ('Loaded','Excluded','Rolled')) THEN 'Loaded' ELSE status END,version=version+1,updated_at=now() WHERE b.id=ANY($1::uuid[])`, [selected.map(c => c.export_booking_id)]);
-            await this.containerHistory(client, call, input.containerIds, 'Excluded', actor, input.reason);
           }
         } else {
-          const remaining = call.exports.filter((c: Document) => !['Loaded','Excluded','Rolled'].includes(c.status));
-          if (remaining.length) throw new ConflictError(`Còn ${remaining.length} container chưa lên tàu. Hoàn tất xếp hoặc ghi lý do không xếp trước khi tàu rời cảng.`);
+          const summary = departureSummary(call);
+          if (summary.unloaded && !isDeepStrictEqual(input.departureAcknowledgement,summary))
+            throw new ConflictError(`Còn ${summary.unloaded}/${summary.total} container chưa xếp. Xác nhận lại đối soát hủy tiếp nhận/giữ hàng tại cảng và giữ nguyên toàn bộ phí đăng ký.`);
+          if (call.exports.some((c: Document) => !c.id || !c.export_booking_id))
+            throw new ConflictError('Còn container chưa xác định hồ sơ xuất chính thức; cần đối soát nguồn trước khi rời cảng.');
           if (call.imports.some((c: Document) => !['IN_YARD','GATED_OUT','DELIVERED'].includes(c.dischargeStatus))) throw new ConflictError('Còn container nhập chưa hoàn tất dỡ/hạ bãi. Kiểm tra phần dỡ tàu trước khi tàu rời cảng.');
           await client.query(`UPDATE terminal_vessel_calls SET arrived_at=COALESCE(arrived_at,$3::timestamptz),departed_at=now(),departed_by=$2 WHERE call_key=$1`, [call.key, actor, call.arrivedAt]);
           if (call.exportVoyageId) {
+            await client.query(`INSERT INTO terminal_departure_manifests(voyage_id,manifest_id)
+              SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING`,[call.exportVoyageId,call.exportManifestIds || []]);
+            await client.query('SELECT reconcile_export_departure($1,$2)',[call.exportVoyageId,actor]);
             await client.query(`UPDATE export_voyages SET status='Departed',departed_at=now(),version=version+1 WHERE id=$1`, [call.exportVoyageId]);
             await client.query(`UPDATE export_booking_containers e SET active=false FROM export_bookings b WHERE b.id=e.export_booking_id AND b.voyage_id=$1 AND e.status='Loaded'`, [call.exportVoyageId]);
             await client.query(`UPDATE export_source_reservations r SET active=false FROM export_bookings b WHERE b.id=r.export_booking_id AND b.voyage_id=$1`, [call.exportVoyageId]);

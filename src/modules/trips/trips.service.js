@@ -1,10 +1,12 @@
 'use strict';
 
 const { Op } = require('sequelize');
+const { randomUUID } = require('crypto');
 const { sequelize } = require('../../config/database');
 const { TransportTrip, TransportTripHistory, NEXT_STATUS_MAP, TRIP_STATUS_ORDER } = require('../../models/TransportTrip');
 const { emitTripStatusUpdated, emitTripAssigned } = require('../../config/socket');
 const { normalizeYardPosition } = require('../../utils/yard-position');
+const { getDriverTripSummary, getTripCargo } = require('./trip-insights');
 
 /**
  * Tạo lịch sử khi thay đổi trạng thái chuyến.
@@ -54,11 +56,15 @@ async function ensureTripsForDriverBookings(userId) {
   const bookings = await sequelize.query(
     `SELECT b.id, b.booking_code, b.booking_type::text AS booking_type, COALESCE(b.vehicle_plate, t.plate_number) AS plate, b.truck_id,
             b.appointment_start, b.appointment_end, b.description,
-            (SELECT ct.container_no FROM booking_containers bc JOIN containers ct ON ct.id = bc.container_id WHERE bc.booking_id = b.id LIMIT 1) AS container_no,
-            (SELECT ty.code FROM booking_containers bc JOIN containers ct ON ct.id = bc.container_id
-               LEFT JOIN container_types ty ON ty.id = ct.container_type_id WHERE bc.booking_id = b.id LIMIT 1) AS container_type,
-            (SELECT ct.seal_no FROM booking_containers bc JOIN containers ct ON ct.id = bc.container_id WHERE bc.booking_id = b.id LIMIT 1) AS seal_no
+            cargo.container_no, cargo.container_type, cargo.seal_no, cargo.cargo_type
        FROM bookings b JOIN drivers dr ON dr.id = b.driver_id LEFT JOIN trucks t ON t.id = b.truck_id
+       LEFT JOIN LATERAL (
+         SELECT c.container_no, ty.code AS container_type, d.seal_number AS seal_no, d.cargo_type::text AS cargo_type
+         FROM booking_containers bc JOIN containers c ON c.id=bc.container_id
+         LEFT JOIN container_types ty ON ty.id=c.container_type_id
+         LEFT JOIN container_declarations d ON d.id=bc.declaration_id AND d.container_id=c.id AND d.carrier_id=b.carrier_id
+         WHERE bc.booking_id=b.id ORDER BY c.container_no,c.id LIMIT 1
+       ) cargo ON true
       WHERE dr.user_id = :userId AND b.status::text IN ('approved', 'ready')
         AND NOT EXISTS (SELECT 1 FROM transport_trips x WHERE x.booking_id = b.id)`,
     { replacements: { userId }, type: sequelize.QueryTypes.SELECT },
@@ -74,6 +80,7 @@ async function ensureTripsForDriverBookings(userId) {
       truckId: b.truck_id,
       containerNo: b.container_no,
       containerType: b.container_type,
+      cargoType: b.cargo_type,
       sealNo: b.seal_no,
       appointmentStart: b.appointment_start,
       appointmentEnd: b.appointment_end,
@@ -159,6 +166,7 @@ async function getMyTrips(driverId, { status, page = 1, limit = 20 } = {}) {
   const formattedTrips = rows.map(formatTrip);
 
   return {
+    summary: await getDriverTripSummary(driverId),
     trips: formattedTrips,
     orders: formattedTrips,
     total: count,
@@ -190,7 +198,7 @@ async function getTripById(tripId, driverId) {
     throw err;
   }
 
-  const formatted = formatTrip(trip);
+  const formatted = { ...formatTrip(trip), containers: await getTripCargo(trip.booking_id) };
   return {
     ...formatted,
     order: formatted,
@@ -313,8 +321,19 @@ async function confirmGateOut(tripId, driverId, note) {
 /**
  * [Admin/Dispatcher] Tạo chuyến vận chuyển mới và giao cho Driver.
  */
-async function createTrip(data) {
-  const tripCode = `TRIP-${Date.now().toString().slice(-8)}`;
+async function createTrip(data, transaction = null) {
+  if (data.bookingId && !transaction) {
+    return sequelize.transaction(async tx => {
+      await sequelize.query('SELECT id FROM bookings WHERE id=:bookingId FOR UPDATE', {replacements:{bookingId:data.bookingId},type:sequelize.QueryTypes.SELECT,transaction:tx});
+      const existing=await TransportTrip.findOne({where:{booking_id:data.bookingId},transaction:tx});
+      if(existing){
+        if(existing.driver_id!==data.driverId)throw Object.assign(new Error('Booking đã có chuyến được giao cho tài xế khác.'),{statusCode:409});
+        return formatTrip(existing);
+      }
+      return createTrip(data,tx);
+    });
+  }
+  const tripCode = `TRIP-${Date.now().toString().slice(-8)}-${randomUUID().slice(0,8).toUpperCase()}`;
 
   const trip = await TransportTrip.create({
     trip_code: tripCode,
@@ -345,12 +364,12 @@ async function createTrip(data) {
     note: data.note || null,
     assigned_by: data.assignedBy || null,
     status: 'Assigned',
-  });
+  }, {transaction});
 
-  await recordHistory(trip.id, null, 'Assigned', data.assignedBy, 'Chuyến được tạo và giao cho tài xế');
+  await recordHistory(trip.id, null, 'Assigned', data.assignedBy, 'Chuyến được tạo và giao cho tài xế',transaction);
 
   const formatted = formatTrip(trip);
-  emitTripAssigned(formatted);
+  if(transaction) transaction.afterCommit(() => emitTripAssigned(formatted)); else emitTripAssigned(formatted);
   return formatted;
 }
 

@@ -47,6 +47,13 @@ export function readinessReasons(c: Document, arrived: boolean, departed: boolea
   return reasons;
 }
 export const readiness = (c: Document, arrived: boolean, departed: boolean): string | null => readinessReasons(c, arrived, departed)[0] || null;
+export function departureSummary(call: Document) {
+  const unloaded = call.exports.filter((c: Document) => c.status !== 'Loaded');
+  const atPort = (c: Document) => !!c.received_at_port || !!c.gate_in_at || !!c.position_id || c.departure_outcome === 'RETAINED_AT_PORT';
+  return { total: call.exports.length, loaded: call.exports.length-unloaded.length, unloaded: unloaded.length,
+    noArrival: unloaded.filter((c: Document) => !atPort(c)).length,
+    retained: unloaded.filter(atPort).length };
+}
 export function buildCalls(data: Snapshot): Document[] {
   const groups = new Map<string, Document>();
   const candidates = new Map<string, string[]>();
@@ -106,7 +113,9 @@ export function buildCalls(data: Snapshot): Document[] {
       if (!departed && !['Loaded','Excluded','Rolled'].includes(c.status) && arrived && !importsComplete(call))
         reasons.unshift('Cần hoàn tất dỡ toàn bộ container nhập trước khi xếp hàng xuất');
       return { ...c, blockedReasons: reasons, blockedReason: reasons[0] || null,
-        loadingStatus: c.status === 'Loaded' ? (departed ? 'DEPARTED' : 'LOADED') : ['Excluded','Rolled'].includes(c.status) ? 'EXCLUDED' : reasons.length ? 'BLOCKED' : 'READY' };
+        loadingStatus: c.departure_outcome === 'CANCELLED_NO_ARRIVAL' ? 'CANCELLED_NO_ARRIVAL'
+          : c.departure_outcome === 'RETAINED_AT_PORT' ? 'RETAINED_AT_PORT'
+          : c.status === 'Loaded' ? (departed ? 'DEPARTED' : 'LOADED') : ['Excluded','Rolled'].includes(c.status) ? 'EXCLUDED' : reasons.length ? 'BLOCKED' : 'READY' };
     });
     call.counts = { imports: call.imports.length, inYard: call.imports.filter((c: Document) => ['IN_YARD','GATED_OUT','DELIVERED'].includes(c.dischargeStatus)).length,
       allocated: call.imports.filter((c: Document) => c.reservedSlot || c.yardSlot || c.allocatedSlot).length,
@@ -114,6 +123,7 @@ export function buildCalls(data: Snapshot): Document[] {
       excluded: call.exports.filter((c: Document) => ['Excluded','Rolled'].includes(c.status)).length,
       ready: call.exports.filter((c: Document) => c.loadingStatus === 'READY').length };
     call.status = departed ? 'DEPARTED' : arrived ? 'OPERATING' : 'SCHEDULED';
+    call.departureSummary = departureSummary(call);
     return call;
   });
 }
