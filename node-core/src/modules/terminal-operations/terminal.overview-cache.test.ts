@@ -5,7 +5,7 @@ describe('Overview read coalescing',()=>{
     const service=new TerminalOperationsService(jest.fn().mockResolvedValue(client) as any);
     const snapshot=jest.spyOn(service as any,'snapshot').mockResolvedValue({
       voyages:[{id:'v',vessel_name:'SHIP',voyage_number:'V01',etd:'2026-12-12T05:00:00Z'}],
-      documents:[],manifests:[],containers:[],states:[],
+      documents:[],manifests:[],containers:[],states:[{call_key:'export:v',arrived_at:'2026-12-12T01:00:00Z'}],
     });
     const result=await service.getOverview('2026-12-12');
     expect(snapshot).toHaveBeenCalledWith(client,true);

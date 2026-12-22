@@ -27,7 +27,7 @@ describe('Terminal daily overview and readiness', () => {
     expect(overview(calls,'2026-12-10').arrivals).toHaveLength(0);
     // From terminal ETD onward it is an overdue call, independently of destination ETA.
     expect(overview(calls,'2026-12-12').arrivals).toHaveLength(1);
-    expect(overview(calls,'2026-12-11').departures).toHaveLength(1);
+    expect(overview(calls,'2026-12-11').departures).toHaveLength(0);
   });
   it('groups matching voyage and manifest sources, retaining distinct ships with the same number', () => {
     const data = empty(); data.voyages = [voyage];
@@ -44,8 +44,8 @@ describe('Terminal daily overview and readiness', () => {
   });
   it('shows actual arrivals on a delayed day without losing the original planned date', () => {
     const data={...empty(),documents:[{doc_key:'d1',data:{vesselName:'SHIP A',voyageNumber:'026I',eta:'2026-12-10 23:00'}}],states:[{call_key:'voyage:d1',arrived_at:'2026-12-11T01:00:00Z',version:1}]};
-    expect(overview(buildCalls(data),'2026-12-10').arrivals).toHaveLength(1);
-    expect(overview(buildCalls(data),'2026-12-11').arrivals).toHaveLength(1);
+    expect(overview(buildCalls(data),'2026-12-10').departures).toHaveLength(1);
+    expect(overview(buildCalls(data),'2026-12-11').departures).toHaveLength(1);
   });
   it('requires exact active yard visit, port acceptance, VGM, customs and actual arrival', () => {
     expect(readiness(ready,true,false)).toBeNull();
@@ -74,6 +74,7 @@ describe('Terminal daily overview and readiness', () => {
     data.states=[{call_key:'export:v1',arrived_at:'2026-12-11T01:00:00Z',departed_at:'2026-12-12T02:00:00Z'} as any];
     calls=buildCalls(data);
     expect(overview(calls,'2026-12-12').departures[0].exports).toHaveLength(1);
+    expect(overview(calls,'2026-12-12').arrivals.map(c=>c.key)).toEqual(['export:v1']);
     expect(calls[0].exports[0].loadingStatus).toBe('DEPARTED');
     expect(overview(calls,'2026-12-13').departures).toHaveLength(0);
   });
@@ -81,7 +82,7 @@ describe('Terminal daily overview and readiness', () => {
     const calls = buildCalls({...empty(), voyages:[voyage], containers:[ready]});
     const board = overview(calls,'2026-12-11');
     expect(board.arrivals.map(c => c.key)).toEqual(['export:v1']);
-    expect(board.departures.map(c => c.key)).toEqual(['export:v1']);
+    expect(board.departures).toEqual([]);
     expect(overview(calls,'2026-12-12').arrivals).toHaveLength(1);
   });
   it('carries unfinished import work forward and then exposes manual departure without exports or ETD', () => {
@@ -105,5 +106,31 @@ describe('Terminal daily overview and readiness', () => {
     expect(overview(calls,'2026-12-12').berths.occupied).toBe(5);
     calls[0].departed = true;
     expect(berthAvailability(calls)).toEqual({capacity:5,occupied:4,available:1});
+  });
+  it.each(['export-only','import-only','mixed'])('retains %s arrival history while unlocking the next stage', kind => {
+    const data: Snapshot = { ...empty(), voyages:[voyage],
+      containers: kind === 'import-only' ? [] : [ready],
+      manifests: kind === 'export-only' ? [] : [{id:'mi',payload:{vesselName:'SHIP A',voyageNumber:'026E',direction:'IMPORT',containers:[{containerNumber:'IMPORT1',dischargeStatus:'PENDING'}]}}] };
+    let calls = buildCalls(data), board = overview(calls,'2026-12-11');
+    expect(board.arrivals.map(c=>c.key)).toEqual(['export:v1']);
+    expect(board.departures).toEqual([]);
+    data.states = [{call_key:'export:v1',arrived_at:'2026-12-11T01:00:00Z'}];
+    calls = buildCalls(data); board = overview(calls,'2026-12-11');
+    expect(calls[0].loadingAllowed).toBe(kind === 'export-only');
+    expect(board.arrivals).toHaveLength(1);
+    expect(board.departures).toHaveLength(kind === 'export-only' ? 1 : 0);
+    if (kind === 'mixed') expect(calls[0].exports[0].blockedReason).toMatch('dỡ toàn bộ');
+    if (data.manifests.length) data.manifests[0].payload.containers[0].dischargeStatus = 'IN_YARD';
+    board = overview(buildCalls(data),'2026-12-11');
+    expect(board.arrivals).toHaveLength(1); expect(board.departures).toHaveLength(1);
+    expect(board.totals.imports).toBe(kind === 'export-only' ? 0 : 1);
+  });
+  it('shows every missing condition and distinguishes physical presence from export receipt', () => {
+    const call = buildCalls({...empty(),voyages:[voyage],containers:[{...ready,status:'Expected',gate_in_at:null,visit_id:null,position_id:null,customs_cleared:false}],states:[{call_key:'export:v1',arrived_at:'2026-12-11T01:00:00Z'}]})[0];
+    expect(call.exports[0].blockedReasons).toEqual([
+      'Container đang trong bãi nhưng chưa đồng bộ lượt tiếp nhận với hồ sơ xuất chuyến này',
+      'Chưa thông quan','Chưa hạ bãi đúng lượt tiếp nhận',
+    ]);
+    expect(call.counts.ready).toBe(0);
   });
 });

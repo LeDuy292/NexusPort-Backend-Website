@@ -68,6 +68,14 @@ const ensureYardResTable = () => {
 async function upsertYardReservationRow(item) {
   if (!item) return null;
   await ensureYardResTable();
+  const lookupNumber = String(item.containerId || item.containerNo || item.booking?.containerId || '').trim().toUpperCase();
+  const lookupBooking = String(item.bookingCode || item.booking?.id || '').trim();
+  if (lookupNumber && lookupBooking) {
+    const [locations] = await sequelize.query('SELECT COALESCE(pickup_location_json(:booking,:number),CASE WHEN :isImport THEN unbooked_import_location(:booking,:number) END) AS location',
+      {replacements:{booking:lookupBooking,number:lookupNumber,isImport:item.direction==='IMPORT'||item.booking?.direction==='IMPORT'||/^BK-IMP-/i.test(lookupBooking)}});
+    const actual = locations[0]?.location;
+    if (actual) item = {...item,...actual};
+  }
   const contId = String(item.containerId || item.containerNo || item.booking?.containerId || '').trim().toUpperCase();
   const id = contId || item.posId || `RES-${Date.now()}`;
   const blockCode = String(item.blockCode || item.block || 'A01').trim().toUpperCase();

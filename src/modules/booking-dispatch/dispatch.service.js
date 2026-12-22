@@ -13,6 +13,7 @@ const DEFAULT_CARRIER_ID = 'c1010101-0000-0000-0000-000000000001';
 const normalizePlate = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 async function syncSingleManifestBooking(gb, context) {
+  if (gb.syncDisabled) return;
   const { carriers, drivers, trucks, containerTypes, containerTypeIds } = context;
   const bookingCode = String(gb.id || gb.bookingCode || '').trim();
   if (!bookingCode) return;
@@ -42,13 +43,42 @@ async function syncSingleManifestBooking(gb, context) {
   await sequelize.transaction({ logging: false }, async transaction => {
     const tQuery = (sql, replacements = {}) => query(sql, replacements, transaction);
 
-    const [existing] = await tQuery(
+    let [existing] = await tQuery(
       `SELECT id, carrier_id, driver_id, truck_id, vehicle_plate, driver_name, booking_type::text AS booking_type,
               status::text AS status, appointment_start, description, gate_type
        FROM bookings WHERE booking_code = :bookingCode LIMIT 1 FOR UPDATE`,
       { bookingCode }
     );
-    if (existing && ['checked_in', 'completed'].includes(existing.status)) return;
+    if (!existing && gb.direction === 'EXPORT' && gb.eportOrderId && gb.exportBookingId) {
+      [existing] = await tQuery(`SELECT b.id,b.carrier_id,b.driver_id,b.truck_id,b.vehicle_plate,b.driver_name,
+          b.booking_type::text AS booking_type,b.status::text AS status,b.appointment_start,b.description,b.gate_type
+        FROM export_transport_links a JOIN bookings b ON b.id=a.gate_booking_id
+        JOIN export_booking_containers e ON e.id=a.export_container_id
+        JOIN eport_service_registrations r ON r.id=a.registration_id
+        WHERE (r.id=:registrationId OR r.draft_id=:registrationId) AND e.export_booking_id=:exportBookingId
+          AND upper(trim(e.container_no))=:containerNo AND b.status::text NOT IN ('canceled','rejected','expired')
+        FOR UPDATE OF b`, {registrationId:gb.eportOrderId,exportBookingId:gb.exportBookingId,
+        containerNo:String(gb.containerId||gb.containerNumber||'').trim().toUpperCase()});
+    }
+    const linkExport = async bookingId => {
+      if (gb.direction !== 'EXPORT' || !gb.eportOrderId || !gb.exportBookingId) return;
+      const [linked] = await tQuery(`SELECT a.export_container_id FROM export_transport_links a
+        JOIN eport_service_registrations r ON r.id=a.registration_id
+        WHERE a.gate_booking_id=:bookingId AND (r.id=:registrationId OR r.draft_id=:registrationId)`,
+        {bookingId,registrationId:gb.eportOrderId});
+      if (linked) {
+        await tQuery('SELECT record_linked_export_receipt(:bookingId)',{bookingId});
+        return;
+      }
+      await tQuery('SELECT bind_export_transport_booking(:bookingId,:registrationId,:containerNo)', {
+        bookingId, registrationId: gb.eportOrderId,
+        containerNo: String(gb.containerId || gb.containerNumber || '').trim().toUpperCase(),
+      });
+    };
+    if (existing && ['checked_in', 'completed'].includes(existing.status)) {
+      await linkExport(existing.id);
+      return;
+    }
     // A registered appointment belongs to Booking. Only the explicit rescheduling flow can edit it.
     let newAppointment = existing ? null : await getNewManifestAppointment(gb, tQuery);
     if (!existing && !newAppointment) {
@@ -276,6 +306,7 @@ async function syncSingleManifestBooking(gb, context) {
       }
     }
 
+    await linkExport(bookingId);
     // Validate after linking containers, so constraint failures roll back before COMMIT.
     await tQuery('SET CONSTRAINTS ALL IMMEDIATE');
   });
@@ -327,8 +358,10 @@ function extractEportRegistrationTrips(regRows) {
         eportOrderNumber: row.number || '',
         companyId: row.carrierId || null,
         direction: flow,
+        exportBookingId: flow === 'EXPORT' && (content.source?.bookingMode === 'LINKED' || snapshot.sourceSnapshot?.verificationStatus === 'SOURCE_LINKED')
+          ? content.source?.bookingId || snapshot.sourceSnapshot?.id || null : null,
         containerNo,
-        blNumber: ordCont?.blNumber || line?.declaration?.blNumber || null,
+        blNumber: ordCont?.blNumber || line?.declaration?.blNumber || content.source?.blNumber || snapshot.sourceSnapshot?.blNumber || null,
         containerType: ordCont?.typeCode || line?.declaration?.isoCode || '40HC',
         sealNumber: ordCont?.sealNumber || line?.declaration?.sealNumber || null,
         grossWeightKg: Number(ordCont?.grossWeightKg || line?.declaration?.weightKg) || 24500,
@@ -363,7 +396,25 @@ async function syncManifestGateBookings() {
   if (process.env.NODE_ENV === 'test') return;
   try {
     const [manifests, carriers, drivers, trucks, containerTypeRows, eportRegRows] = await Promise.all([
-      query(`SELECT id, payload->>'manifestNumber' AS "manifestNumber", payload->'generatedBookings' AS bookings FROM shipping_manifests
+      query(`SELECT id, payload->>'manifestNumber' AS "manifestNumber", payload->'generatedBookings' AS bookings,
+               (upper(COALESCE(payload->>'vesselStatus','')) IN ('DEPARTED','COMPLETED')
+                OR EXISTS (SELECT 1 FROM terminal_vessel_calls t WHERE t.departed_at IS NOT NULL AND (
+                  t.call_key='manifest:' || shipping_manifests.id::text
+                  OR t.call_key IN (SELECT 'voyage:' || d.doc_key FROM shipping_line_documents d
+                    WHERE d.kind='VOYAGE' AND upper(trim(d.data->>'vesselName'))=upper(trim(payload->>'vesselName'))
+                      AND upper(trim(d.data->>'voyageNumber'))=upper(trim(payload->>'voyageNumber')))
+                  OR t.call_key IN (SELECT 'export:' || v.id::text FROM export_voyages v
+                    WHERE upper(trim(v.vessel_name))=upper(trim(payload->>'vesselName'))
+                      AND upper(trim(v.voyage_number))=upper(trim(payload->>'voyageNumber')))))
+                OR EXISTS (SELECT 1 FROM shipping_line_documents d WHERE d.kind='VOYAGE'
+                  AND upper(trim(d.data->>'vesselName'))=upper(trim(payload->>'vesselName'))
+                  AND upper(trim(d.data->>'voyageNumber'))=upper(trim(payload->>'voyageNumber'))
+                  AND upper(COALESCE(d.data->>'status','')) IN ('DEPARTED','COMPLETED'))
+                OR EXISTS (SELECT 1 FROM export_voyages v
+                  WHERE upper(trim(v.vessel_name))=upper(trim(payload->>'vesselName'))
+                    AND upper(trim(v.voyage_number))=upper(trim(payload->>'voyageNumber'))
+                    AND (v.departed_at IS NOT NULL OR v.status='Departed'))) AS "voyageCompleted"
+             FROM shipping_manifests
              WHERE (payload->>'portApprovalStatus' = 'PORT_APPROVED' OR payload->>'status' = 'PORT_APPROVED')
                AND jsonb_typeof(payload->'generatedBookings')='array' AND payload->'generatedBookings'<>'[]'::jsonb`),
       query('SELECT id, company_name FROM carriers'),
@@ -392,7 +443,8 @@ async function syncManifestGateBookings() {
       for (const rawGb of manifest.bookings) {
         try {
           let gb = { ...rawGb, sourceManifestId: rawGb.sourceManifestId || manifest.id,
-            sourceManifestNumber: rawGb.sourceManifestNumber || manifest.manifestNumber };
+            sourceManifestNumber: rawGb.sourceManifestNumber || manifest.manifestNumber,
+            syncDisabled: Boolean(rawGb.syncDisabled || manifest.voyageCompleted) };
           const contNo = String(gb?.containerId || gb?.containerNumber || '').trim().toUpperCase();
           const dir = (String(gb?.direction || '').toUpperCase() === 'IMPORT' || gb?.operation === 'Pickup') ? 'IMPORT' : 'EXPORT';
           if (contNo) {
@@ -400,19 +452,26 @@ async function syncManifestGateBookings() {
             syncedContainerKeys.add(contNo);
           }
 
-          // Container có nhiều đơn mở: ưu tiên đơn mới nhất (activeByKey giữ đơn cập nhật gần nhất),
-          // đơn cũ gắn sẵn trong booking chỉ dùng khi không còn đơn mới nào cho container này.
-          const matchedEport =
-            (contNo && activeByKey.get(`${dir}:${contNo}`)) ||
-            (contNo && activeByKey.get(contNo)) ||
-            (gb?.eportOrderId && contNo && activeByOrderCont.get(`${gb.eportOrderId}:${contNo}`)) ||
-            null;
+          // Match the consignment, not another voyage using the same equipment.
+          const matchedEport = matchRegistration(gb, allActiveTrips);
+          if (gb.syncDisabled) {
+            const sourceBl = String(gb.blNumber || gb.cargoDeclarationId || '').trim().toUpperCase();
+            for (const trip of allActiveTrips) {
+              if (trip.direction === dir && trip.containerNo === contNo &&
+                  (gb.eportOrderId ? [trip.eportOrderId, trip.eportDraftId].includes(String(gb.eportOrderId))
+                    : !sourceBl || sourceBl === String(trip.blNumber || '').trim().toUpperCase())) {
+                syncedContainerKeys.add(`${trip.eportOrderId}:${dir}:${contNo}`);
+              }
+            }
+            continue;
+          }
 
           if (matchedEport) {
             gb = {
               ...gb,
               transportSubmitted: true,
               eportOrderId: matchedEport.eportOrderId || gb.eportOrderId,
+              exportBookingId: matchedEport.exportBookingId || gb.exportBookingId,
               eportOrderNumber: matchedEport.eportOrderNumber || gb.eportOrderNumber,
               companyId: matchedEport.companyId || gb.companyId,
               blNumber: matchedEport.blNumber || gb.blNumber || gb.cargoDeclarationId,
@@ -481,6 +540,7 @@ async function syncManifestGateBookings() {
           appointmentStart: eportTrip.appointmentStart,
           appointmentEnd: eportTrip.appointmentEnd,
           eportOrderId: eportTrip.eportOrderId,
+          exportBookingId: eportTrip.exportBookingId,
           eportOrderNumber: eportTrip.eportOrderNumber,
           paymentStatus: eportTrip.paymentStatus,
           portBillPaid: eportTrip.portBillPaid,

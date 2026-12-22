@@ -31,6 +31,11 @@ describe('Terminal staff API boundary',()=>{
   it('cannot combine a vessel departure with an implicit container selection',async()=>{
     expect((await request(app).post('/terminal/actions').auth(token(),{type:'bearer'}).send({requestId:randomUUID(),callKey:'test',expectedVersion:0,action:'depart',containerIds:[randomUUID()]})).status).toBe(422);
   });
+  it('accepts intake reconciliation only with the authenticated staff actor',async()=>{
+    const body={requestId:randomUUID(),callKey:'export:test',expectedVersion:1,action:'receive',containerIds:[randomUUID()],reason:''};
+    expect((await request(app).post('/terminal/actions').auth(token(),{type:'bearer'}).send(body)).status).toBe(200);
+    expect(service.act).toHaveBeenCalledWith(body,id);
+  });
   it('binds the actor to the authenticated account and rejects actor overrides',async()=>{
     const body={requestId:randomUUID(),callKey:'test',expectedVersion:0,action:'arrive'};
     expect((await request(app).post('/terminal/actions').auth(token(),{type:'bearer'}).send({...body,actorId:randomUUID()})).status).toBe(422);

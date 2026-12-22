@@ -1,7 +1,7 @@
 'use strict';
 jest.mock('../src/config/database',()=>({sequelize:{query:jest.fn(),transaction:jest.fn((options,fn)=>fn({id:'sync'}))}}));
 const {sequelize}=require('../src/config/database');
-const {syncManifestGateBookings}=require('../src/modules/booking-dispatch/dispatch.service');
+const {syncManifestGateBookings,extractEportRegistrationTrips}=require('../src/modules/booking-dispatch/dispatch.service');
 const manifest={id:'manifest-a',bookings:[{id:'BK-IMPORT',direction:'IMPORT',status:'Ready',containerNumber:'CMAU4012030',containerId:'CMAU4012030',blNumber:'BL-A',driverName:'Driver',licensePlate:'43C-12345'}]};
 let originalEnv, warning;
 beforeEach(()=>{
@@ -38,4 +38,26 @@ test('replaying a planned stay preserves its physical state and original appoint
  const statements=sequelize.query.mock.calls.map(([sql])=>sql);
  expect(statements.some(sql=>/UPDATE container_visits|INSERT INTO container_visits|UPDATE containers|INSERT INTO container_positions/.test(sql))).toBe(false);
  expect(statements.at(-1)).toBe('SET CONSTRAINTS ALL IMMEDIATE');
+});
+
+test('linked order retains its source export booking and B/L for every transport trip',()=>{
+ const {allActiveTrips}=extractEportRegistrationTrips([{id:'order',carrierId:'company',snapshot:{
+  content:{flow:'EXPORT',source:{bookingMode:'LINKED',bookingId:'export-source',blNumber:'BL-SOURCE'},
+   delivery:{trips:[{containerNumber:'EGHU5202012',driverName:'Driver',truckPlate:'43C-92001'}]}},
+ }}]);
+ expect(allActiveTrips[0]).toMatchObject({exportBookingId:'export-source',blNumber:'BL-SOURCE',containerNo:'EGHU5202012'});
+});
+
+test('manifest sync reuses the exact linked ePort booking after Gate Out instead of creating a duplicate stay',async()=>{
+ sequelize.query.mockImplementation(async sql=>{
+  if(sql.includes("payload->'generatedBookings'"))return [{id:'manifest',bookings:[{id:'BK-MANIFEST',direction:'EXPORT',containerId:'EGHU5202012',cargoDeclarationId:'BL-SOURCE',status:'Ready',driverName:'Driver',licensePlate:'43C-92001'}]}];
+  if(sql.includes('FROM eport_service_registrations r')&&!sql.includes('export_transport_links'))return [{id:'order',carrierId:'company',paymentStatus:'PAID',snapshot:{content:{flow:'EXPORT',source:{bookingMode:'LINKED',bookingId:'export-source',blNumber:'BL-SOURCE'},delivery:{trips:[{containerNumber:'EGHU5202012',driverName:'Driver',truckPlate:'43C-92001'}]}}}}];
+  if(sql.includes('FROM export_transport_links a JOIN bookings b'))return [{id:'canonical-booking',status:'completed'}];
+  if(sql.includes('SELECT a.export_container_id FROM export_transport_links'))return [{export_container_id:'export-container'}];
+  return [];
+ });
+ await syncManifestGateBookings();
+ expect(warning).not.toHaveBeenCalled();
+ expect(sequelize.query.mock.calls.some(([sql,options])=>sql.includes('record_linked_export_receipt')&&options.replacements.bookingId==='canonical-booking')).toBe(true);
+ expect(sequelize.query.mock.calls.some(([sql])=>/^\s*(INSERT|UPDATE|DELETE)/i.test(sql))).toBe(false);
 });
