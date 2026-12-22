@@ -120,9 +120,15 @@ export class DriverRouteService {
         block: null, zone: null, bay: null, row: null, tier: null, source,
       };
     })() : null;
-    const arrived = normalizeDestinationKey(row.destinationKey) === routeDestinationKey(row) ? row.arrivedAt ?? null : null;
-    // Tài xế không xác nhận tình trạng container: sẵn sàng ra cổng khi đã đến điểm giao nhận và bãi đã hoàn tất mọi thao tác của booking.
-    const readyForExit = !!arrived && !!row.yardCompletedAt && (row.yardOpenTasks ?? 0) === 0 && row.bookingStatus !== 'completed';
+    // Pickup completion removes the current yard placement. The resolved target
+    // may therefore disappear/change even though this gate visit has finished its
+    // handover. A completed exchange is stronger evidence than a live target key.
+    const handoverCompleted = !!row.yardCompletedAt && (row.yardOpenTasks ?? 0) === 0;
+    const arrived = normalizeDestinationKey(row.destinationKey) === routeDestinationKey(row) || handoverCompleted
+      ? row.arrivedAt ?? null : null;
+    // Cargo completion never substitutes for physical Gate Out. Keep routing to
+    // the exit until the gate records that this vehicle actually left.
+    const readyForExit = handoverCompleted;
     const phase = row.gateOutAt ? 'exited' : readyForExit ? 'ready_for_gate_out' : arrived ? 'at_yard' : 'to_yard';
     const position = currentNodeId ?? row.currentNodeId ?? undefined;
     if (readyForExit || row.gateOutAt) {

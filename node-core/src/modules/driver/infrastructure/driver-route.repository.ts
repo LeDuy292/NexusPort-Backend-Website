@@ -106,7 +106,11 @@ export const driverRouteQuery = `
  LEFT JOIN container_confirmation_audits au ON au.booking_id=b.id AND au.container_id=c.id AND au.driver_id=gt.driver_id
  LEFT JOIN LATERAL (SELECT e.occurred_at FROM yard_operation_events e WHERE e.container_id=c.id AND e.driver_id=gt.driver_id
    AND e.operation_status='Completed' AND e.occurred_at>=gt.checked_at
-   AND (op."Id" IS NULL OR e.operation_id=op."Id") AND e.occurred_at<=COALESCE(ex.checked_at,now())
+   AND (e.operation_id=op."Id" OR EXISTS(SELECT 1 FROM yard_tasks finished
+     WHERE finished."Id"=e.operation_id AND finished.booking_id=b.id
+       AND finished."ContainerId"=c.id AND NOT finished."IsDeleted"
+       AND (finished.container_visit_id IS NULL OR finished.container_visit_id=bc.container_visit_id)))
+   AND e.occurred_at<=COALESCE(ex.checked_at,now())
    ORDER BY e.occurred_at DESC LIMIT 1) ev ON true
  LEFT JOIN LATERAL (SELECT r.released_at FROM yard_gate_out_requests r WHERE r.status='COMPLETED' AND r.released_at>=gt.checked_at
    AND r.booking_code=b.booking_code AND upper(trim(r.container_id))=upper(trim(c.container_no))

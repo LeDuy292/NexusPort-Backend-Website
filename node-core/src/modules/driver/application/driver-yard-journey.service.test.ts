@@ -243,6 +243,38 @@ describe("Gate In to yard handover to physical Gate Out", () => {
     expect(route.journey?.phase).toBe("at_yard");
     expect(route.target?.location).toBe("A-S1");
   });
+  it("does not return a completed pickup to arrival after its yard placement is released", async () => {
+    const route = await serviceFor({
+      ...row,
+      operationId: null,
+      targetLocation: "A-S2",
+      destinationSource: 'demo_admission',
+      destinationKey: '|A01.01.01.1',
+      arrivedAt: '2026-10-17T10:10:00Z',
+      yardCompletedAt: '2026-10-17T10:11:00Z',
+      yardOpenTasks: 0,
+      currentNodeId: 'service',
+    }).service.get('driver', row.containerId);
+    expect(route.journey).toMatchObject({
+      phase: 'ready_for_gate_out', arrivedAt: '2026-10-17T10:10:00Z', canArrive: false,
+      gateOutAt: null,
+    });
+    expect(route.target?.location).toBe('GATE-03');
+    expect(route.navigation?.waypoints.map(n => n.id)).toEqual(['service', 'out']);
+  });
+  it("uses staff handover evidence for legacy clients without a route-arrival record", async () => {
+    const route = await serviceFor({ ...row, arrivedAt: null, destinationKey: null,
+      yardCompletedAt: '2026-10-17T10:11:00Z', yardOpenTasks: 0,
+    }).service.get('driver', row.containerId);
+    expect(route.journey).toMatchObject({ phase: 'ready_for_gate_out', canArrive: false, gateOutAt: null });
+  });
+  it("cargo booking completion cannot send an inside truck back to handover", async () => {
+    const route = await serviceFor({ ...row, bookingStatus: 'completed',
+      yardCompletedAt: '2026-10-17T10:11:00Z', yardOpenTasks: 0,
+    }).service.get('driver', row.containerId);
+    expect(route.journey?.phase).toBe('ready_for_gate_out');
+    expect(route.journey?.gateOutAt).toBeNull();
+  });
   it("rejects driver supplied gate mutations", async () => {
     const { service } = serviceFor(row);
     await expect(

@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using NexusPort.Infrastructure.Database;
 using NexusPort.Modules.Yard.Application.DTOs;
@@ -214,6 +215,7 @@ public class YardDischargeService : IYardDischargeService
         {
             var conn = _context.Database.GetDbConnection();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = _context.Database.CurrentTransaction?.GetDbTransaction();
             cmd.CommandText = @"
                 SELECT id, payload
                 FROM shipping_manifests
@@ -273,6 +275,7 @@ public class YardDischargeService : IYardDischargeService
         {
             var conn = _context.Database.GetDbConnection();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = _context.Database.CurrentTransaction?.GetDbTransaction();
             cmd.CommandText = @"
                 SELECT id, payload
                 FROM shipping_manifests
@@ -322,26 +325,26 @@ public class YardDischargeService : IYardDischargeService
 
             var finalSlot = YardPosition.Normalize(!string.IsNullOrEmpty(dto.ActualSlot) ? dto.ActualSlot : matchedContainer.ReservedSlot);
 
+            if (dto.ConfirmPutdown && YardPosition.Parse(finalSlot) is null)
+                throw new ValidationException("ActualSlot", "Cần vị trí hạ bãi thực tế hợp lệ trước khi xác nhận hoàn tất.");
+
+            await using var putdownTransaction = await _context.Database.BeginTransactionAsync(cancellationToken);
+
+            // Validate and publish the exact physical stay before changing the manifest.
+            // A missing slot, vessel arrival, or conflicting placement rolls back everything.
+            if (dto.ConfirmPutdown)
+                await MarkSlotOccupiedAsync(matchedManifestId.Value, finalSlot!, cleanNo, cancellationToken);
+
             // Cập nhật lại DB (kèm ảnh chụp hư hỏng nếu có)
             await UpdateManifestContainerStatusAsync(matchedManifestId.Value, cleanNo, matchedContainer.DischargeStatus, matchedContainer.DischargedAt.Value, matchedContainer.Condition, matchedContainer.InspectionNotes, finalSlot, dto.DamagePhotos, cancellationToken);
-
-            if (dto.ConfirmPutdown && !string.IsNullOrEmpty(finalSlot))
-            {
-                try
-                {
-                    await MarkSlotOccupiedAsync(finalSlot, cleanNo, cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "[TallyScan] Không thể đánh dấu slot occupied cho container {CleanNo}", cleanNo);
-                }
-            }
 
             // Đồng bộ trạng thái vào bảng yard_tasks
             if (!string.IsNullOrEmpty(finalSlot))
             {
                 await UpdateYardTaskOnTallyScanAsync(cleanNo, finalSlot, dto.ConfirmPutdown, dto.Condition, cancellationToken);
             }
+
+            await putdownTransaction.CommitAsync(cancellationToken);
 
             return new TallyScanResultDto
             {
@@ -456,6 +459,8 @@ public class YardDischargeService : IYardDischargeService
             }
 
             // Kích thước: Bay lẻ = 20ft; Bay chẵn = 40ft/45ft
+            var requiredLength = is20ft ? 20 : (cont.IsoType ?? "").StartsWith("45") ? 45 : 40;
+            if (slot.ContainerLengthFt.HasValue && slot.ContainerLengthFt != requiredLength) continue;
             if (is20ft && slot.Bay % 2 == 0) continue;
             if (!is20ft && slot.Bay % 2 != 0) continue;
 
@@ -830,6 +835,7 @@ public class YardDischargeService : IYardDischargeService
         {
             var conn = _context.Database.GetDbConnection();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = _context.Database.CurrentTransaction?.GetDbTransaction();
             cmd.CommandText = "SELECT id, payload FROM shipping_manifests WHERE id = @id";
             var param = cmd.CreateParameter();
             param.ParameterName = "@id";
@@ -911,6 +917,7 @@ public class YardDischargeService : IYardDischargeService
         {
             var conn = _context.Database.GetDbConnection();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = _context.Database.CurrentTransaction?.GetDbTransaction();
             cmd.CommandText = "UPDATE shipping_manifests SET payload = jsonb_set(payload, '{bills}', @bills::jsonb, true), revision = revision + 1 WHERE id = @id";
             var pJson = cmd.CreateParameter();
             pJson.ParameterName = "@bills";
@@ -1021,6 +1028,7 @@ public class YardDischargeService : IYardDischargeService
         {
             var conn = _context.Database.GetDbConnection();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = _context.Database.CurrentTransaction?.GetDbTransaction();
             cmd.CommandText = "UPDATE shipping_manifests SET payload = @payload::jsonb, revision = revision + 1 WHERE id = @id";
             var pJson = cmd.CreateParameter();
             pJson.ParameterName = "@payload";
@@ -1040,77 +1048,18 @@ public class YardDischargeService : IYardDischargeService
         }
     }
 
-    private async Task MarkSlotOccupiedAsync(string slotCoordinate, string containerNo, CancellationToken cancellationToken)
+    private async Task MarkSlotOccupiedAsync(Guid manifestId, string slotCoordinate, string containerNo, CancellationToken cancellationToken)
     {
-        if (YardPosition.Parse(slotCoordinate) is not { } position) return;
-        var (blockCode, bay, row, tier) = position;
-
         await _context.Database.OpenConnectionAsync(cancellationToken);
         try
         {
-            var conn = _context.Database.GetDbConnection();
-
-            // 1. Tìm hoặc tạo Container trong bảng containers
-            Guid contId;
-            using (var findCmd = conn.CreateCommand())
-            {
-                findCmd.CommandText = "SELECT id FROM containers WHERE container_no = @containerNo LIMIT 1";
-                var p = findCmd.CreateParameter(); p.ParameterName = "@containerNo"; p.Value = containerNo; findCmd.Parameters.Add(p);
-                var result = await findCmd.ExecuteScalarAsync(cancellationToken);
-                if (result != null && result != DBNull.Value)
-                {
-                    contId = (Guid)result;
-                    using var updateCmd = conn.CreateCommand();
-                    updateCmd.CommandText = "UPDATE containers SET status = 'stored'::container_status, updated_at = now() WHERE id = @id";
-                    var pId = updateCmd.CreateParameter(); pId.ParameterName = "@id"; pId.Value = contId; updateCmd.Parameters.Add(pId);
-                    await updateCmd.ExecuteNonQueryAsync(cancellationToken);
-                }
-                else
-                {
-                    contId = Guid.NewGuid();
-                    using var insertCmd = conn.CreateCommand();
-                    insertCmd.CommandText = "INSERT INTO containers (id, container_no, status, created_at) VALUES (@id, @containerNo, 'stored'::container_status, now())";
-                    var pId = insertCmd.CreateParameter(); pId.ParameterName = "@id"; pId.Value = contId; insertCmd.Parameters.Add(pId);
-                    var pNo = insertCmd.CreateParameter(); pNo.ParameterName = "@containerNo"; pNo.Value = containerNo; insertCmd.Parameters.Add(pNo);
-                    await insertCmd.ExecuteNonQueryAsync(cancellationToken);
-                }
-            }
-
-            // 2. Tìm Slot ID theo tọa độ
-            Guid? slotId = null;
-            using (var slotCmd = conn.CreateCommand())
-            {
-                slotCmd.CommandText = @"
-                    SELECT s.id 
-                    FROM yard_slots s 
-                    JOIN yard_blocks b ON s.block_id = b.id 
-                    WHERE b.code = @blockCode AND s.bay = @bay AND s.row_no = @row AND s.tier = @tier 
-                    LIMIT 1";
-                var pB = slotCmd.CreateParameter(); pB.ParameterName = "@blockCode"; pB.Value = blockCode; slotCmd.Parameters.Add(pB);
-                var pBay = slotCmd.CreateParameter(); pBay.ParameterName = "@bay"; pBay.Value = bay; slotCmd.Parameters.Add(pBay);
-                var pRow = slotCmd.CreateParameter(); pRow.ParameterName = "@row"; pRow.Value = row; slotCmd.Parameters.Add(pRow);
-                var pTier = slotCmd.CreateParameter(); pTier.ParameterName = "@tier"; pTier.Value = tier; slotCmd.Parameters.Add(pTier);
-                var res = await slotCmd.ExecuteScalarAsync(cancellationToken);
-                if (res != null && res != DBNull.Value)
-                {
-                    slotId = (Guid)res;
-                }
-            }
-
-            // 3. Cập nhật Slot sang occupied và ghi nhận container_positions
-            if (slotId.HasValue)
-            {
-                using var assignCmd = conn.CreateCommand();
-                assignCmd.CommandText = @"
-                    UPDATE yard_slots SET status = 'occupied' WHERE id = @slotId;
-                    UPDATE container_positions SET is_current = false WHERE slot_id = @slotId;
-                    INSERT INTO container_positions (id, container_id, slot_id, placed_at, is_current)
-                    VALUES (@newPosId, @contId, @slotId, now(), true);";
-                var pSlot = assignCmd.CreateParameter(); pSlot.ParameterName = "@slotId"; pSlot.Value = slotId.Value; assignCmd.Parameters.Add(pSlot);
-                var pCont = assignCmd.CreateParameter(); pCont.ParameterName = "@contId"; pCont.Value = contId; assignCmd.Parameters.Add(pCont);
-                var pPos = assignCmd.CreateParameter(); pPos.ParameterName = "@newPosId"; pPos.Value = Guid.NewGuid(); assignCmd.Parameters.Add(pPos);
-                await assignCmd.ExecuteNonQueryAsync(cancellationToken);
-            }
+            using var cmd = _context.Database.GetDbConnection().CreateCommand();
+            cmd.Transaction = _context.Database.CurrentTransaction?.GetDbTransaction();
+            cmd.CommandText = "SELECT confirm_import_putdown(@manifest, @number, @location)";
+            var manifest = cmd.CreateParameter(); manifest.ParameterName = "manifest"; manifest.Value = manifestId; cmd.Parameters.Add(manifest);
+            var number = cmd.CreateParameter(); number.ParameterName = "number"; number.Value = containerNo; cmd.Parameters.Add(number);
+            var location = cmd.CreateParameter(); location.ParameterName = "location"; location.Value = slotCoordinate; cmd.Parameters.Add(location);
+            await cmd.ExecuteScalarAsync(cancellationToken);
         }
         finally
         {
@@ -1192,7 +1141,10 @@ public class YardDischargeService : IYardDischargeService
     {
         try
         {
-            var task = await _context.Set<YardTask>().FirstOrDefaultAsync(t => t.ContainerNo == containerNo, cancellationToken);
+            var task = await _context.Set<YardTask>()
+                .Where(t => t.ContainerNo == containerNo && !t.IsDeleted && t.OperationType == "Dỡ Tàu Nhập" && t.ToLocation == slotCoordinate)
+                .OrderByDescending(t => t.CreatedAt)
+                .FirstOrDefaultAsync(cancellationToken);
             if (task != null)
             {
                 if (string.IsNullOrEmpty(task.VehiclePlate))
@@ -1223,6 +1175,7 @@ public class YardDischargeService : IYardDischargeService
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "[UpdateYardTaskOnTallyScan] Lỗi cập nhật yard_task cho container {ContNo}", containerNo);
+            throw;
         }
     }
 

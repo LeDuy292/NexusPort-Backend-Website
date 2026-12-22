@@ -50,7 +50,8 @@ public sealed partial class ServiceOrderService
     }
 
     private static bool PaymentOrderEligible(JsonObject order)
-        => order["registrationId"] != null && (S(order, "status") is "CONFIRMED" or "RECEIVED" or "APPROVED")
+        => order["registrationId"] != null && ((S(order, "status") is "CONFIRMED" or "RECEIVED" or "APPROVED")
+            || S(order,"status")=="CANCELLED" && order["fullRegistrationFeeDue"]?.GetValue<bool>()==true)
             && (S(order, "approvalStatus") is "NOT_REQUIRED" or "APPROVED");
 
     private static void PaymentVersion(JsonObject order, int expectedVersion)

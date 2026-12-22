@@ -83,6 +83,10 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
     private const string OrderFields = """
         d.id,d.carrier_id AS "carrierId",COALESCE(r.number,d.number) AS number,d.number AS "draftNumber",
         r.id AS "registrationId",r.number AS "registrationNumber",d.flow,o.status,
+        departure_full_fee_due(d.id) AS "fullRegistrationFeeDue",
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('id',x.id,'containerNumber',x.container_no,'outcome',x.outcome,'reason',x.reason)),'[]'::jsonb)
+          FROM terminal_departure_outcomes x WHERE EXISTS(SELECT 1 FROM export_transport_links a
+            WHERE a.export_container_id=x.export_container_id AND a.registration_id=r.id)) AS "departureOutcomes",
         o.approval_status AS "approvalStatus",o.payment_status AS "paymentStatus",o.version,d.version AS "draftVersion",
         COALESCE(r.snapshot->>'mainServiceName',s.name,'Chưa chọn dịch vụ') AS "mainServiceName",
         COALESCE(r.snapshot->'sourceSnapshot'->>'bookingNumber',r.snapshot->'content'->'source'->>'referenceNumber',
@@ -117,7 +121,7 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
           FROM eport_customs_verifications cv WHERE cv.draft_id=d.id LIMIT 1) AS "customsVerification",
         CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN bill.total ELSE r.total END AS total,r.currency,
         COALESCE(r.snapshot->>'pricingMode','LEGACY') AS "pricingMode",
-        CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN CASE WHEN o.status IN ('CANCELLED','REJECTED') THEN o.status WHEN bill.id IS NULL THEN 'AWAITING' ELSE 'PUBLISHED' END ELSE 'LEGACY' END AS "pricingStatus",
+        CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN CASE WHEN o.status IN ('CANCELLED','REJECTED') AND NOT departure_full_fee_due(d.id) THEN o.status WHEN bill.id IS NULL THEN 'AWAITING' ELSE 'PUBLISHED' END ELSE 'LEGACY' END AS "pricingStatus",
         (SELECT COALESCE(jsonb_agg(jsonb_build_object('kind',m.kind,'status',m.status,'sentAt',m.sent_at)),'[]'::jsonb) FROM eport_service_mail_queue m WHERE m.draft_id=d.id) AS "emailNotifications",
         bill.created_at AS "feesPublishedAt",
         bill.external_reference AS "billingReference",
@@ -159,10 +163,11 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
         var isCompleted = row["isCompleted"]?.GetValue<bool>() == true;
         var refundStatus = row["refund"]?["status"]?.GetValue<string>() ?? "";
         var hasActiveRefund = refundStatus is "CANCEL_REQUESTED" or "AWAITING_BANK_INFO" or "PENDING_TRANSFER" or "COMPLETED";
+        var fullFeeDue = row["fullRegistrationFeeDue"]?.GetValue<bool>() == true;
         var canCancelUnpaidBeforeGateIn = payment != "PAID" && !reviewRequired && status is "DRAFT" or "CONFIRMED" or "PENDING_APPROVAL" or "RECEIVED" or "APPROVED" && !hasGateIn && !isCompleted;
         var canCancelPaidBeforeGateIn = payment == "PAID" && status is "CONFIRMED" or "RECEIVED" or "APPROVED" && !hasGateIn && !isCompleted && !reviewRequired && !hasActiveRefund;
         if (company.HasValue && status == "DRAFT") result.AddRange(["EDIT", "REVIEW"]);
-        if (canCancelUnpaidBeforeGateIn || canCancelPaidBeforeGateIn) result.Add("CANCEL");
+        if (!fullFeeDue && (canCancelUnpaidBeforeGateIn || canCancelPaidBeforeGateIn)) result.Add("CANCEL");
         if (!company.HasValue)
         {
             if (status is "CONFIRMED" or "PENDING_APPROVAL") result.Add("RECEIVE");
@@ -170,8 +175,7 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
             if (status == "RECEIVED" && unsettled) result.Add("REJECT");
         }
         if (!reviewRequired && S(row,"pricingStatus") != "AWAITING" && company.HasValue && row["registrationId"] != null &&
-            status is "CONFIRMED" or "RECEIVED" or "APPROVED" &&
-            S(row, "approvalStatus") is "NOT_REQUIRED" or "APPROVED" &&
+            PaymentOrderEligible(row) &&
             payment is "UNPAID" or "FAILED" && (row["total"]?.GetValue<decimal>() ?? 0) > 0)
             result.Add("CREATE_PAYMENT");
         return result.ToArray();

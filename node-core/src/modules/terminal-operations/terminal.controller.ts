@@ -6,7 +6,8 @@ import { ForbiddenError, UnauthorizedError, ValidationError } from '../../shared
 import { sendSuccess } from '../../shared/utils/response';
 import { TerminalOperationsService } from './terminal.service';
 const actionSchema = z.object({ requestId: z.string().uuid(), callKey: z.string().min(1).max(250), expectedVersion: z.number().int().min(0),
-  action: z.enum(['arrive','load','exclude','depart','receive']), containerIds: z.array(z.string().uuid()).max(500).default([]), reason: z.string().trim().max(1000).default('') }).strict();
+  action: z.enum(['arrive','load','depart','receive']), containerIds: z.array(z.string().uuid()).max(500).default([]), reason: z.string().trim().max(1000).default(''),
+  departureAcknowledgement: z.object({ total:z.number().int().min(0),loaded:z.number().int().min(0),unloaded:z.number().int().min(0),noArrival:z.number().int().min(0),retained:z.number().int().min(0) }).strict().optional() }).strict();
 type StaffRequest = Request & { terminalActor?: string };
 export function createTerminalOperationsRouter(service = new TerminalOperationsService()) {
   const router = Router();
