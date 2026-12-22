@@ -1281,9 +1281,22 @@ class CargoNotificationService {
           SELECT e.id, e.reference_no, e.activity, e.eir_status, e.plate_number,
                  e.customer_name, e.transport_company_name, e.empty_return_place, e.check_in_at,
                  e.check_out_at, e.issued_at, e.bl_booking_no, e.sound_damage_code, e.remark,
-                 e.gate_label, e.terminal_signatory, e.transportation_signatory, e.raw_payload
+                 e.gate_label, e.terminal_signatory, e.transportation_signatory, e.raw_payload,
+                 ctx.container_no AS ctx_container_no, ctx.booking_code AS ctx_booking_code, ctx.driver_name AS ctx_driver_name
           FROM eir_transactions e
-          WHERE 1=1
+          -- Số container / booking / tài xế lấy theo lượt bãi và booking của phiếu khi raw_payload không lưu sẵn
+          LEFT JOIN LATERAL (
+            SELECT (SELECT c.container_no FROM container_visits v JOIN containers c ON c.id = v.container_id WHERE v.id = e.container_visit_id) AS container_no,
+                   b.booking_code, b.driver_name
+              FROM (SELECT 1) one
+              LEFT JOIN bookings b ON b.id = COALESCE(e.booking_id,
+                CASE WHEN e.raw_payload->>'sourceBookingId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                     THEN (e.raw_payload->>'sourceBookingId')::uuid END)
+          ) ctx ON true
+          -- Không hiện phiếu demo (dữ liệu mẫu không có container/booking thật)
+          WHERE e.reference_no NOT ILIKE 'DEMO-%' AND e.reference_no NOT ILIKE 'EIR-DEMO-%'
+            AND COALESCE(e.source_system, '') NOT IN ('demo_history_import', 'demo_history_cleanup')
+            AND COALESCE(e.raw_payload->>'demo', 'false') <> 'true'
         `;
         const eirRepl = {};
         if (effectiveCarrierId) {
@@ -1319,7 +1332,8 @@ class CargoNotificationService {
           eirRepl.carrierId = effectiveCarrierId;
         }
         if (s) {
-          eirSql += ` AND (e.reference_no ILIKE :s OR e.bl_booking_no ILIKE :s OR e.plate_number ILIKE :s OR e.customer_name ILIKE :s OR COALESCE(e.raw_payload->>'containerNumber', '') ILIKE :s)`;
+          eirSql += ` AND (e.reference_no ILIKE :s OR e.bl_booking_no ILIKE :s OR e.plate_number ILIKE :s OR e.customer_name ILIKE :s OR COALESCE(e.raw_payload->>'containerNumber', '') ILIKE :s
+            OR COALESCE(ctx.container_no, '') ILIKE :s OR COALESCE(ctx.booking_code, '') ILIKE :s)`;
           eirRepl.s = `%${s}%`;
         }
         eirSql += ` ORDER BY COALESCE(e.issued_at, e.check_in_at, e.created_at) DESC LIMIT 50`;
@@ -1327,7 +1341,7 @@ class CargoNotificationService {
 
         for (const e of eirList) {
           const rp = (e.raw_payload && typeof e.raw_payload === 'object') ? e.raw_payload : {};
-          const contNo = rp.containerNumber || rp.containerId || null;
+          const contNo = rp.containerNumber || rp.containerId || e.ctx_container_no || null;
           const isOut = String(e.activity || '').toLowerCase() === 'out' || String(e.activity || '').toUpperCase() === 'GATE_OUT';
           docs.push({
             id: e.id,
@@ -1342,8 +1356,9 @@ class CargoNotificationService {
             issuedAt: e.issued_at || e.check_in_at,
             checkInAt: e.check_in_at,
             checkOutAt: e.check_out_at,
-            relatedNumber: e.bl_booking_no,
-            blBookingNo: e.bl_booking_no,
+            relatedNumber: e.bl_booking_no || rp.blNumber || e.ctx_booking_code || null,
+            blBookingNo: e.bl_booking_no || rp.blNumber || e.ctx_booking_code || null,
+            bookingCode: e.ctx_booking_code || null,
             containerId: contNo,
             containerNo: contNo,
             containerType: rp.containerType || null,
@@ -1355,7 +1370,7 @@ class CargoNotificationService {
             damageDetails: Array.isArray(rp.damageDetails) ? rp.damageDetails : [],
             damagePhotos: await signPhotos(rp.damagePhotos),
             truckPlate: e.plate_number,
-            driverName: rp.driverName || e.transportation_signatory || null,
+            driverName: rp.driverName || e.transportation_signatory || e.ctx_driver_name || null,
             emptyDepot: e.empty_return_place,
             emptyReturnDepot: e.empty_return_place,
             gateName: e.gate_label || null,
@@ -1526,7 +1541,14 @@ class CargoNotificationService {
     switch (type.toUpperCase()) {
       case 'EIR': {
         const [eir] = await sequelize.query(`
-          SELECT * FROM eir_transactions WHERE reference_no = :id OR id::text = :id LIMIT 1
+          SELECT e.*,
+                 (SELECT c.container_no FROM container_visits v JOIN containers c ON c.id = v.container_id WHERE v.id = e.container_visit_id) AS ctx_container_no,
+                 bk.booking_code AS ctx_booking_code, bk.driver_name AS ctx_driver_name
+            FROM eir_transactions e
+            LEFT JOIN bookings bk ON bk.id = COALESCE(e.booking_id,
+              CASE WHEN e.raw_payload->>'sourceBookingId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                   THEN (e.raw_payload->>'sourceBookingId')::uuid END)
+            WHERE e.reference_no = :id OR e.id::text = :id LIMIT 1
         `, { replacements: { id }, type: sequelize.QueryTypes.SELECT });
 
         if (!eir) {
@@ -1541,8 +1563,8 @@ class CargoNotificationService {
           activityLabel: eir.activity === 'GATE_OUT' ? 'Giao container ra cổng (Gate Out)' : 'Hạ container vào cảng (Gate In)',
           status: eir.eir_status || 'ISSUED',
           truckPlate: eir.plate_number,
-          driverName: eir.driver_name || eir.transportation_signatory || 'Tài xế giao nhận',
-          containerNo: eir.raw_payload?.containerNumber || 'Cont theo lệnh',
+          driverName: eir.raw_payload?.driverName || eir.transportation_signatory || eir.ctx_driver_name || 'Tài xế giao nhận',
+          containerNo: eir.raw_payload?.containerNumber || eir.ctx_container_no || 'Cont theo lệnh',
           sealNo: eir.raw_payload?.sealNumber || 'Seal nguyên vẹn',
           condition: eir.sound_damage_code || 'Tốt / Không móp vỡ',
           emptyReturnDepot: eir.empty_return_place || 'Depot chỉ định',
@@ -1550,7 +1572,7 @@ class CargoNotificationService {
           gateLabel: eir.gate_label || 'GATE-01',
           issuedAt: eir.issued_at || eir.check_in_at || eir.created_at,
           customerName: eir.customer_name || eir.transport_company_name,
-          bookingNo: eir.bl_booking_no,
+          bookingNo: eir.bl_booking_no || eir.raw_payload?.blNumber || eir.ctx_booking_code,
           remark: eir.remark || 'Không có ghi chú thêm',
           terminalSignatory: eir.terminal_signatory || 'Nhân viên cổng cảng',
           transportationSignatory: eir.transportation_signatory || eir.driver_name || 'Tài xế xác nhận',
