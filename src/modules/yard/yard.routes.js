@@ -12,9 +12,20 @@ router.get('/layout', authenticate,
   authorize('Yard Operator', 'Dispatcher', 'Administrator', 'Gate Officer'),
   async (_req, res, next) => {
     try {
-      const { getLayoutSnapshot } = require('./yard-layout');
+      const { getLayoutResponseBody } = require('./yard-layout');
       res.set('Cache-Control', 'no-store');
-      res.json({ success: true, data: await getLayoutSnapshot() });
+      res.type('application/json').send(await getLayoutResponseBody());
+    } catch (error) { next(error); }
+  });
+
+// Xe đang trong cảng và ô bãi xe đang lấy/hạ cont (dữ liệu nhỏ, để vẽ chấm xe trên sơ đồ bãi)
+router.get('/trucks-in-yard', authenticate,
+  authorize('Yard Operator', 'Dispatcher', 'Administrator', 'Gate Officer'),
+  async (_req, res, next) => {
+    try {
+      const { getTrucksInYard } = require('./yard-trucks');
+      res.set('Cache-Control', 'no-store');
+      res.json({ success: true, data: await getTrucksInYard() });
     } catch (error) { next(error); }
   });
 
@@ -93,7 +104,7 @@ router.post('/blocks',authenticate,authorize('Yard Operator','Administrator'),as
   try{res.status(201).json({success:true,data:await require('./yard-layout.commands').createBlock(req.body)});}catch(error){next(error);}
 });
 router.get('/blocks',authenticate,authorize('Yard Operator','Dispatcher','Administrator','Gate Officer'),async(_req,res,next)=>{
-  try{const layout=require('./yard-layout');res.set('Cache-Control','no-store');res.json({success:true,data:layout.blockDirectory(await layout.getLayoutSnapshot())});}catch(error){next(error);}
+  try{const layout=require('./yard-layout');res.set('Cache-Control','no-store');res.json({success:true,data:layout.blockDirectory(layout.compactLayoutSnapshot(await layout.getLayoutSnapshotCached(3000)))});}catch(error){next(error);}
 });
 router.post('/slots/:id/maintenance',authenticate,authorize('Yard Operator','Administrator'),async(req,res,next)=>{
   try{res.json({success:true,data:await require('./yard-layout.commands').setMaintenance(req.params.id,req.body.maintenance)});}catch(error){next(error);}

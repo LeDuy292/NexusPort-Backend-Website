@@ -281,6 +281,41 @@ function getLayoutSnapshotCached(ttlMs = SNAPSHOT_TTL_MS) {
 function invalidateLayoutSnapshotCache() {
   snapshotCache = null;
   snapshotCachedAt = 0;
+  layoutBodyCache = null;
+}
+
+// Phản hồi GET /yard/layout: ~8.800 ô nhưng chỉ vài trăm ô có hàng, mỗi ô trống mang ~15 trường null
+// làm JSON ~4,5 MB. Bỏ các trường null (client đọc như undefined) và chuỗi hóa một lần cho mọi request
+// đến trong vòng LAYOUT_BODY_TTL_MS (gom các màn hình mở cùng lúc), dữ liệu vẫn gần như thời gian thực.
+const LAYOUT_BODY_TTL_MS = 3 * 1000;
+let layoutBodyCache = null;
+let layoutBodyInFlight = null;
+
+function compactLayoutSnapshot(snapshot) {
+  return {
+    ...snapshot,
+    slots: snapshot.slots.map((slot) => {
+      const out = {};
+      for (const key in slot) if (slot[key] !== null && slot[key] !== undefined) out[key] = slot[key];
+      return out;
+    }),
+  };
+}
+
+function getLayoutResponseBody() {
+  if (layoutBodyCache && Date.now() - layoutBodyCache.at < LAYOUT_BODY_TTL_MS) return Promise.resolve(layoutBodyCache.body);
+  if (!layoutBodyInFlight) {
+    layoutBodyInFlight = getLayoutSnapshot()
+      .then((snap) => {
+        snapshotCache = snap;
+        snapshotCachedAt = Date.now();
+        const body = JSON.stringify({ success: true, data: compactLayoutSnapshot(snap) });
+        layoutBodyCache = { body, at: Date.now() };
+        return body;
+      })
+      .finally(() => { layoutBodyInFlight = null; });
+  }
+  return layoutBodyInFlight;
 }
 
 function blockDirectory(snapshot) {
@@ -304,5 +339,7 @@ module.exports = {
   getLayoutSnapshot,
   getLayoutSnapshotCached,
   invalidateLayoutSnapshotCache,
+  compactLayoutSnapshot,
+  getLayoutResponseBody,
   blockDirectory,
 };
