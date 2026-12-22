@@ -240,13 +240,38 @@ yardReservationsRoutes.delete('/slot', async (req, res) => {
   }
 });
 
+async function resetFreedReservedYardSlots(freedRows) {
+  if (!Array.isArray(freedRows) || freedRows.length === 0) return;
+  for (const row of freedRows) {
+    const bCode = String(row.block_code || '').replace(/^Block\s*/i, '').trim().toUpperCase();
+    const bay = parseInt(row.bay, 10);
+    const rowNo = parseInt(row.row_no, 10);
+    const tier = parseInt(row.tier, 10);
+    if (!bCode || Number.isNaN(bay) || Number.isNaN(rowNo) || Number.isNaN(tier)) continue;
+    await sequelize.query(`
+      UPDATE yard_slots ys
+      SET status = 'empty'
+      FROM yard_blocks yb
+      WHERE ys.block_id = yb.id
+        AND UPPER(yb.code) = :bCode
+        AND ys.bay = :bay AND ys.row_no = :rowNo AND ys.tier = :tier
+        AND ys.status::text = 'reserved'
+        AND NOT EXISTS (SELECT 1 FROM container_positions cp WHERE cp.slot_id = ys.id AND cp.is_current = true)
+        AND NOT EXISTS (SELECT 1 FROM yard_slot_reservations ysr WHERE ysr.slot_id = ys.id AND ysr.reserved_to IS NULL);
+    `, { replacements: { bCode, bay, rowNo, tier } });
+  }
+}
+
 yardReservationsRoutes.delete('/container/:containerId', async (req, res) => {
   const key = (req.params.containerId || '').trim().toUpperCase();
   try {
     await ensureYardResTable();
-    await sequelize.query(`DELETE FROM persistent_yard_reservations WHERE UPPER(container_no) = :key OR UPPER(id) = :key`, {
-      replacements: { key },
-    });
+    const [deleted] = await sequelize.query(
+      `DELETE FROM persistent_yard_reservations WHERE UPPER(container_no) = :key OR UPPER(id) = :key RETURNING block_code, bay, row_no, tier`,
+      { replacements: { key } }
+    );
+    await resetFreedReservedYardSlots(deleted);
+    invalidateLayoutSnapshotCache();
     return res.json({ success: true });
   } catch (err) {
     console.warn('[YardReservations] DB delete error:', err.message);
@@ -257,9 +282,12 @@ yardReservationsRoutes.delete('/container/:containerId', async (req, res) => {
 yardReservationsRoutes.delete('/:posId', async (req, res) => {
   try {
     await ensureYardResTable();
-    await sequelize.query(`DELETE FROM persistent_yard_reservations WHERE id = :id OR data->>'posId' = :id`, {
-      replacements: { id: req.params.posId },
-    });
+    const [deleted] = await sequelize.query(
+      `DELETE FROM persistent_yard_reservations WHERE id = :id OR data->>'posId' = :id RETURNING block_code, bay, row_no, tier`,
+      { replacements: { id: req.params.posId } }
+    );
+    await resetFreedReservedYardSlots(deleted);
+    invalidateLayoutSnapshotCache();
     return res.json({ success: true });
   } catch (err) {
     console.warn('[YardReservations] DB delete error:', err.message);
@@ -270,7 +298,11 @@ yardReservationsRoutes.delete('/:posId', async (req, res) => {
 yardReservationsRoutes.delete('/', async (_req, res) => {
   try {
     await ensureYardResTable();
-    await sequelize.query(`DELETE FROM persistent_yard_reservations`);
+    const [deleted] = await sequelize.query(
+      `DELETE FROM persistent_yard_reservations RETURNING block_code, bay, row_no, tier`
+    );
+    await resetFreedReservedYardSlots(deleted);
+    invalidateLayoutSnapshotCache();
     return res.json({ success: true });
   } catch (err) {
     console.warn('[YardReservations] DB clear error:', err.message);

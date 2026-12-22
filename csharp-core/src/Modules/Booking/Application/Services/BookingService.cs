@@ -500,6 +500,7 @@ public partial class BookingService : IBookingService
         }
 
         await _repository.UpdateAsync(entity, cancellationToken);
+        await ReleaseReservedYardSlotsForBookingAsync(entity, cancellationToken);
 
         // Emit real business notification to Database (NXP-044)
         await _notificationService.SendAsync(new SendNotificationDto
@@ -515,6 +516,81 @@ public partial class BookingService : IBookingService
         var cancelDto = MapToDto(entity);
         await EnrichBookingDtosAsync(new List<BookingDto> { cancelDto }, cancellationToken);
         return cancelDto;
+    }
+
+    /// <summary>
+    /// Giải phóng vị trí đặt chỗ bãi (persistent_yard_reservations, yard_slot_reservations, yard_slots, yard_tasks)
+    /// khi Booking bị hủy hoặc bị từ chối và container chưa vào bãi vật lý.
+    /// </summary>
+    private async Task ReleaseReservedYardSlotsForBookingAsync(Domain.Entities.Booking entity, CancellationToken cancellationToken)
+    {
+        var bookingContIds = entity.BookingContainers.Select(bc => bc.ContainerId).Distinct().ToList();
+        if (bookingContIds.Count == 0) return;
+
+        var contIdCsv = string.Join(",", bookingContIds);
+        await _context.Database.ExecuteSqlRawAsync("""
+            WITH target_conts AS (
+                SELECT ct.id, ct.container_no
+                FROM containers ct
+                WHERE ct.id = ANY(string_to_array({0}, ',')::uuid[])
+                  AND lower(COALESCE(ct.status::text, '')) <> 'in_yard'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM container_positions cp
+                      WHERE cp.container_id = ct.id AND cp.is_current = true
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM booking_containers bc
+                      JOIN bookings b ON b.id = bc.booking_id
+                      WHERE bc.container_id = ct.id
+                        AND b.id <> {1}
+                        AND lower(COALESCE(b.status::text, '')) NOT IN ('cancelled', 'canceled', 'completed', 'rejected')
+                  )
+            ),
+            freed_ysr AS (
+                UPDATE yard_slot_reservations r
+                SET reserved_to = now()
+                FROM target_conts tc
+                WHERE r.container_id = tc.id
+                  AND r.reserved_to IS NULL
+                RETURNING r.slot_id
+            ),
+            freed_pyr AS (
+                DELETE FROM persistent_yard_reservations pyr
+                USING target_conts tc
+                WHERE upper(COALESCE(pyr.container_no, pyr.id, '')) = upper(tc.container_no)
+                RETURNING pyr.block_code, pyr.bay, pyr.row_no, pyr.tier
+            )
+            UPDATE yard_slots ys
+            SET status = 'empty'::yard_slot_status
+            FROM yard_blocks yb
+            WHERE ys.block_id = yb.id
+              AND ys.status::text = 'reserved'
+              AND (
+                  ys.id IN (SELECT slot_id FROM freed_ysr)
+                  OR EXISTS (
+                      SELECT 1 FROM freed_pyr fp
+                      WHERE upper(yb.code) = upper(regexp_replace(fp.block_code, '^Block\s*', '', 'i'))
+                        AND ys.bay = fp.bay
+                        AND ys.row_no = fp.row_no
+                        AND ys.tier = fp.tier
+                  )
+              )
+              AND NOT EXISTS (SELECT 1 FROM container_positions cp WHERE cp.slot_id = ys.id AND cp.is_current = true)
+              AND NOT EXISTS (SELECT 1 FROM yard_slot_reservations r2 WHERE r2.slot_id = ys.id AND r2.reserved_to IS NULL);
+            """, new object[] { contIdCsv, entity.Id }, cancellationToken);
+
+        await _context.Database.ExecuteSqlRawAsync("""
+            UPDATE yard_tasks yt
+            SET "Status" = 'Cancelled',
+                "Notes" = COALESCE(NULLIF(yt."Notes", ''), 'Lịch hẹn đã bị hủy'),
+                "UpdatedAt" = now()
+            FROM containers ct
+            WHERE ct.id = ANY(string_to_array({0}, ',')::uuid[])
+              AND upper(yt."ContainerNo") = upper(ct.container_no)
+              AND lower(COALESCE(yt."Status", '')) IN ('assigned', 'pending', 'queued')
+              AND lower(COALESCE(ct.status::text, '')) <> 'in_yard'
+              AND NOT EXISTS (SELECT 1 FROM container_positions cp WHERE cp.container_id = ct.id AND cp.is_current = true);
+            """, new object[] { contIdCsv }, cancellationToken);
     }
 
     public async Task<BookingDto> ApproveAsync(Guid id, Guid approvedBy, CancellationToken cancellationToken = default)
@@ -645,6 +721,7 @@ public partial class BookingService : IBookingService
         }
 
         await _repository.UpdateAsync(entity, cancellationToken);
+        await ReleaseReservedYardSlotsForBookingAsync(entity, cancellationToken);
 
         // Notify Carrier
         await _notificationService.SendAsync(new SendNotificationDto

@@ -265,6 +265,86 @@ public sealed partial class ServiceOrderService
               AND status::text = 'reserved'
             """, ct, containerCsv);
 
+        // 4c. Giải phóng vị trí đặt trước trên sơ đồ bãi (nếu container chưa vào bãi vật lý và không còn booking hoạt động)
+        await Exec("""
+            WITH freed_ysr AS (
+                UPDATE yard_slot_reservations r
+                SET reserved_to = now()
+                FROM containers ct
+                WHERE r.container_id = ct.id
+                  AND upper(ct.container_no) = ANY(string_to_array(@p0, ','))
+                  AND r.reserved_to IS NULL
+                  AND lower(COALESCE(ct.status::text, '')) <> 'in_yard'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM container_positions cp
+                      WHERE cp.container_id = ct.id AND cp.is_current = true
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM booking_containers bc
+                      JOIN bookings b ON b.id = bc.booking_id
+                      WHERE bc.container_id = ct.id
+                        AND lower(COALESCE(b.status::text, '')) NOT IN ('cancelled', 'canceled', 'completed', 'rejected')
+                  )
+                RETURNING r.slot_id
+            ),
+            freed_pyr AS (
+                DELETE FROM persistent_yard_reservations pyr
+                WHERE upper(COALESCE(pyr.container_no, pyr.id, '')) = ANY(string_to_array(@p0, ','))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM containers ct
+                      WHERE upper(ct.container_no) = upper(COALESCE(pyr.container_no, pyr.id, ''))
+                        AND (
+                            lower(COALESCE(ct.status::text, '')) = 'in_yard'
+                            OR EXISTS (
+                                SELECT 1 FROM container_positions cp
+                                WHERE cp.container_id = ct.id AND cp.is_current = true
+                            )
+                            OR EXISTS (
+                                SELECT 1 FROM booking_containers bc
+                                JOIN bookings b ON b.id = bc.booking_id
+                                WHERE bc.container_id = ct.id
+                                  AND lower(COALESCE(b.status::text, '')) NOT IN ('cancelled', 'canceled', 'completed', 'rejected')
+                            )
+                        )
+                  )
+                RETURNING pyr.block_code, pyr.bay, pyr.row_no, pyr.tier
+            )
+            UPDATE yard_slots ys
+            SET status = 'empty'::yard_slot_status
+            FROM yard_blocks yb
+            WHERE ys.block_id = yb.id
+              AND ys.status::text = 'reserved'
+              AND (
+                  ys.id IN (SELECT slot_id FROM freed_ysr)
+                  OR EXISTS (
+                      SELECT 1 FROM freed_pyr fp
+                      WHERE upper(yb.code) = upper(regexp_replace(fp.block_code, '^Block\s*', '', 'i'))
+                        AND ys.bay = fp.bay
+                        AND ys.row_no = fp.row_no
+                        AND ys.tier = fp.tier
+                  )
+              )
+              AND NOT EXISTS (SELECT 1 FROM container_positions cp WHERE cp.slot_id = ys.id AND cp.is_current = true)
+              AND NOT EXISTS (SELECT 1 FROM yard_slot_reservations r2 WHERE r2.slot_id = ys.id AND r2.reserved_to IS NULL)
+            """, ct, containerCsv);
+
+        await Exec("""
+            UPDATE yard_tasks yt
+            SET "Status" = 'Cancelled',
+                "Notes" = COALESCE(NULLIF(yt."Notes", ''), 'Đơn dịch vụ ePort đã bị hủy'),
+                "UpdatedAt" = now()
+            WHERE upper(yt."ContainerNo") = ANY(string_to_array(@p0, ','))
+              AND lower(COALESCE(yt."Status", '')) IN ('assigned', 'pending', 'queued')
+              AND NOT EXISTS (
+                  SELECT 1 FROM containers ct
+                  WHERE upper(ct.container_no) = upper(yt."ContainerNo")
+                    AND (
+                        lower(COALESCE(ct.status::text, '')) = 'in_yard'
+                        OR EXISTS (SELECT 1 FROM container_positions cp WHERE cp.container_id = ct.id AND cp.is_current = true)
+                    )
+              )
+            """, ct, containerCsv);
+
         // 5. Giải phóng trạng thái Tài xế (drivers) nếu không còn chuyến/lịch hoạt động nào khác
         if (affectedDrivers.Count > 0)
         {
