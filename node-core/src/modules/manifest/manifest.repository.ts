@@ -484,21 +484,35 @@ export class ManifestRepository {
 
     return { success: true, message: 'Đã xóa toàn bộ bản khai, đơn ePort và giải phóng toàn bộ vị trí đặt chỗ bãi để test lại từ đầu.' };
   }
-  async savePortBookings(id: string, bookings: any[]): Promise<any> {
-    const result = await query(`UPDATE shipping_manifests SET
-      payload = jsonb_set(payload, '{generatedBookings}', $2::jsonb),
-      revision = revision + 1
-      WHERE id::text = $1 
-         OR payload->>'manifestNumber' = $1
-         OR payload->>'id' = $1
-         OR payload->>'voyageNumber' = $1 
-         OR payload->'voyageInfo'->>'voyageNumber' = $1 
-         OR payload->>'vesselName' = $1 
-         OR payload->'voyageInfo'->>'vesselName' = $1
-      RETURNING id`, [id, JSON.stringify(bookings)]);
-    if (!result.rows[0]) {
+  async savePortBookings(id: string, bookings: any[], canApprove = false): Promise<any> {
+    // Chỉ cập nhật đúng một bản khai theo id (trước đây khớp cả tên tàu / số chuyến nên có thể ghi đè nhiều bản khai).
+    const current = (await query(`SELECT id, payload->'generatedBookings' AS bookings FROM shipping_manifests
+      WHERE id::text = $1 OR payload->>'manifestNumber' = $1 OR payload->>'id' = $1 ORDER BY (id::text = $1) DESC LIMIT 1`, [id])).rows[0];
+    if (!current) {
       return { success: true, notFound: true, message: `Bản khai ${id} không tồn tại trên PostgreSQL server.` };
     }
-    return { id: result.rows[0].id, count: bookings.length };
+    let next = Array.isArray(bookings) ? bookings : [];
+    if (!canApprove) {
+      // Chỉ Dispatcher / Quản trị viên được ra quyết định duyệt / từ chối lịch hẹn. Vai trò khác (vd. công ty vận tải gửi
+      // thông tin xe: WaitingTransport -> Pending) vẫn cập nhật được, nhưng không tự đặt trạng thái đã duyệt / từ chối.
+      const decided = (v: unknown) => ['approved', 'ready', 'rejected'].includes(String(v ?? '').toLowerCase());
+      const approvalKeys = ['approvedAt', 'approvedBy', 'approvalStatus', 'rejectedReason', 'rejectedAt', 'rejectedBy'];
+      const stored = new Map((Array.isArray(current.bookings) ? current.bookings : []).map((b: any) => [String(b?.id ?? ''), b]));
+      next = next.map((b: any) => {
+        const prev: any = stored.get(String(b?.id ?? ''));
+        const kept: any = { ...b };
+        if (decided(b?.status) && String(b?.status).toLowerCase() !== String(prev?.status ?? '').toLowerCase()) {
+          kept.status = prev?.status ?? 'Pending';
+        }
+        for (const key of approvalKeys) {
+          if (prev && key in prev) kept[key] = prev[key]; else delete kept[key];
+        }
+        return kept;
+      });
+    }
+    const result = await query(`UPDATE shipping_manifests SET payload = jsonb_set(payload, '{generatedBookings}', $2::jsonb), revision = revision + 1
+      WHERE id = $1 RETURNING id`, [current.id, JSON.stringify(next)]);
+    return { id: result.rows[0].id, count: next.length };
   }
+
 }
