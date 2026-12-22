@@ -17,7 +17,7 @@ current DB role. Only Dispatcher, Administrator and Admin have access.
 - `GET /calls/:key`: the exact call, import/export container lists, readiness
   reasons, current operation version and the latest 30 confirmations.
 - `POST /actions`: `{requestId, callKey, expectedVersion, action, containerIds,
-  reason}`. Actions: `arrive`, `load`, `exclude`, `depart`. `containerIds` are
+  reason}`. Actions: `arrive`, `load`, `exclude`, `depart`, `receive`. `containerIds` are
   **export_booking_containers.id**, not physical equipment IDs. Up to 500 per
   action. Exclusion needs a reason. Arrival/departure take no container IDs.
 
@@ -42,6 +42,31 @@ and booking_containers, current physical position placed after Gate In, physical
 state in_yard, and vessel arrival. A declaration or a reserved slot alone cannot
 prove physical readiness. GateIn remains the existing export status; readiness
 is derived rather than writing unsupported READY_FOR_LOADING into that column.
+
+The default `Cần xử lý` view shows each call only at its pending stage. Export-only
+calls unlock loading/departure after arrival; calls with imports unlock it only
+after all imports are discharged. `Tất cả` retains each completed step alongside
+pending work, and `Hoàn tất` shows completion separately for each board. A departed
+call can appear in both history boards, with arrival/discharge completion on the
+left and departure on the right. Arrival history is retained on the departure
+day even when the actual arrival was earlier. History links allow reviewing the
+completed discharge step; active links redirect to the current stage. The API
+still rejects loading while imports remain unfinished. Daily totals do not
+double-count calls when both history cards are visible.
+
+Apply migrations `20261222_091` through `20261222_093` for intake reconciliation.
+Exact official declarations are linked before the existing physical gate guard.
+For earlier unlinked receipts, dispatcher action `receive` validates a unique
+active yard stay, a completed Gate In for the same container, matching seal/VGM
+and cargo snapshot, then records the gate link, actual entry time and audit.
+Distinct source declarations remain immutable. Customs approval and physical
+positions are never created by reconciliation. All missing readiness reasons are
+returned in `blockedReasons`; reserved slots are labelled as planned in the UI.
+
+An authorized maintenance repair can use
+`node database/scripts/reconcile-export-intake.cjs --export-container <uuid> --voyage <number>`.
+It validates in a rolled-back transaction by default; add `--apply` to commit.
+It refuses ambiguous receipts and records maintenance history with a null actor.
 
 Bulk loading updates the existing export lifecycle, ends only the linked active
 visits/current positions, releases the corresponding slot reservations and

@@ -214,7 +214,7 @@ export class ManifestRepository {
     return (await query('SELECT bl_number FROM shipping_manifest_bills WHERE owner_id=$1 AND bl_number=ANY($2::text[])', [owner, numbers])).rows.map(r => r.bl_number);
   }
   async lookupContainer(number: string): Promise<RegisteredEquipment | null> {
-    return (await query(`${registeredEquipment} WHERE c.container_no=$1 AND NOT c.identity_quarantined`, [number])).rows[0] ?? null;
+    return (await query(`${registeredEquipment} WHERE c.container_no=$1 AND NOT c.identity_quarantined AND NOT EXISTS (SELECT 1 FROM yard_demo_container_policy demo WHERE demo.container_id=c.id)`, [number])).rows[0] ?? null;
   }
   async searchAvailableContainers(queryText = '', limit = 20, direction?: string): Promise<RegisteredEquipment[]> {
     const clean = String(queryText || '').trim().toUpperCase().replace(/[\s-]+/g, '');
@@ -240,7 +240,7 @@ export class ManifestRepository {
     try {
       return (await query(
         `${registeredEquipment}
-         WHERE NOT c.identity_quarantined
+         WHERE NOT c.identity_quarantined AND NOT EXISTS (SELECT 1 FROM yard_demo_container_policy demo WHERE demo.container_id=c.id)
            AND ($1 = '' OR UPPER(c.container_no) LIKE $2)
            ${directionClause}
            AND NOT EXISTS (
@@ -278,7 +278,7 @@ export class ManifestRepository {
       if ((err as { code?: string }).code === '42P01') {
         return (await query(
           `${registeredEquipment}
-           WHERE NOT c.identity_quarantined
+           WHERE NOT c.identity_quarantined AND NOT EXISTS (SELECT 1 FROM yard_demo_container_policy demo WHERE demo.container_id=c.id)
              AND ($1 = '' OR UPPER(c.container_no) LIKE $2)
            ORDER BY (CASE WHEN $1 <> '' AND UPPER(c.container_no) LIKE $3 THEN 0 ELSE 1 END), c.container_no ASC
            LIMIT $4`,

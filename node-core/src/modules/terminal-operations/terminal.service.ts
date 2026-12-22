@@ -5,7 +5,7 @@ import { getClient } from '../../infrastructure/database/db';
 import { ConflictError, NotFoundError, ValidationError } from '../../shared/errors/app-error';
 import { berthAvailability, buildCalls, Document, overview, Snapshot } from './terminal.model';
 
-export type TerminalAction = { requestId: string; callKey: string; expectedVersion: number; action: 'arrive'|'load'|'exclude'|'depart'; containerIds: string[]; reason: string };
+export type TerminalAction = { requestId: string; callKey: string; expectedVersion: number; action: 'arrive'|'load'|'exclude'|'depart'|'receive'; containerIds: string[]; reason: string };
 export class TerminalOperationsService {
   private overviewReads = new Map<string, { expires: number; promise: Promise<any> }>();
   constructor(private connect = getClient) {}
@@ -23,8 +23,8 @@ export class TerminalOperationsService {
       JOIN containers c ON c.id=e.container_id
       LEFT JOIN LATERAL (
         SELECT visit.id AS visit_id,visit.visit_status,p.id AS position_id,p.slot_id,
-          concat(block.code,'-',lpad(s.bay::text,2,'0'),'-',lpad(s.row_no::text,2,'0'),'-',s.tier) AS yard_slot
-        FROM export_gate_links l JOIN booking_containers bc ON bc.booking_id=l.gate_booking_id AND bc.container_id=e.container_id AND bc.declaration_id=e.declaration_id
+          CASE WHEN p.id IS NOT NULL THEN concat(block.code,'-',lpad(s.bay::text,2,'0'),'-',lpad(s.row_no::text,2,'0'),'-',s.tier) END AS yard_slot
+        FROM export_gate_links l JOIN booking_containers bc ON bc.booking_id=l.gate_booking_id AND bc.container_id=e.container_id
         JOIN container_visits visit ON visit.id=bc.container_visit_id AND visit.container_id=e.container_id
         LEFT JOIN container_positions p ON p.container_id=e.container_id AND p.is_current AND p.placed_at>=e.gate_in_at AND p.placed_at<=now()
         LEFT JOIN yard_slots s ON s.id=p.slot_id LEFT JOIN yard_blocks block ON block.id=s.block_id
@@ -44,7 +44,7 @@ export class TerminalOperationsService {
         const result = overview(buildCalls(await this.snapshot(client, true)), date);
         const compact = (call: Document) => ({ key: call.key, vesselName: call.vesselName, voyageNumber: call.voyageNumber,
           eta: call.eta, etd: call.etd, arrivedAt: call.arrivedAt, departedAt: call.departedAt,
-          arrived: call.arrived, departed: call.departed, status: call.status, version: call.version,
+          arrived: call.arrived, departed: call.departed, loadingAllowed: call.loadingAllowed, status: call.status, version: call.version,
           exportVoyageId: call.exportVoyageId, importManifestIds: call.importManifestIds,
           counts: { ...call.counts, ready: undefined },
           importsComplete: call.imports.every((c: Document) => ['IN_YARD','GATED_OUT','DELIVERED'].includes(c.dischargeStatus)), summary: true });
@@ -112,12 +112,20 @@ export class TerminalOperationsService {
         await client.query('UPDATE terminal_vessel_calls SET arrived_at=now(),arrived_by=$2 WHERE call_key=$1', [call.key, actor]);
         await this.syncVoyage(client, call, 'BERTHED', 'ata');
       } else {
-        if (!call.arrived && input.action !== 'exclude') throw new ValidationError('Cần xác nhận tàu cập cảng trước.');
-        if (input.action === 'load' || input.action === 'exclude') {
+        if (!call.arrived && !['exclude','receive'].includes(input.action)) throw new ValidationError('Cần xác nhận tàu cập cảng trước.');
+        if (input.action === 'load' && !call.loadingAllowed) throw new ConflictError('Cần hoàn tất dỡ toàn bộ container nhập trước khi xếp hàng xuất.');
+        if (input.action === 'load' || input.action === 'exclude' || input.action === 'receive') {
           const selected = input.containerIds.map(id => call.exports.find((c: Document) => c.id === id));
           if (!selected.length || selected.some(c => !c)) throw new ValidationError('Danh sách container không thuộc chuyến này.');
           if (new Set(input.containerIds).size !== input.containerIds.length) throw new ValidationError('Container bị chọn trùng.');
-          if (input.action === 'load') {
+          if (input.action === 'receive') {
+            try {
+              for (const id of input.containerIds) await client.query('SELECT reconcile_export_intake($1,$2)', [id, actor]);
+            } catch (error: any) {
+              if (error.code === '23514') throw new ConflictError(error.message);
+              throw error;
+            }
+          } else if (input.action === 'load') {
             const blocked = selected.filter(c => c.blockedReason);
             if (blocked.length) throw new ConflictError(blocked.map(c => `${c.containerNumber}: ${c.blockedReason}`).join('; '));
             await this.load(client, call, selected, actor);

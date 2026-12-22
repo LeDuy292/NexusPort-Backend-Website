@@ -51,6 +51,14 @@ async function syncReadyForGateOut(containerNo, gateId, userId, eirReferenceNo =
         ORDER BY g.checked_at DESC LIMIT 1 FOR UPDATE OF b`, { replacements: { contNo, bookingCode: String(bookingCode || '').trim().toUpperCase() }, type: 'SELECT', transaction });
       if (!gin) throw Object.assign(new Error('Chưa có lượt Gate In đang hoạt động đúng booking để hoàn tất giao nhận.'), {statusCode:409});
 
+      if (gin.booking_type === 'dropoff') {
+        await sequelize.query('SELECT complete_dropoff_yard_position(:bookingId,:containerNo,:actorId)', {
+          replacements: { bookingId: gin.booking_id, containerNo: contNo,
+            actorId: UUID_RE.test(String(userId || '')) ? userId : null },
+          type: 'SELECT', transaction,
+        });
+      }
+
       // Xác định mã cổng ra (mặc định GATE-02)
       let outGateCode = 'GATE-02';
       if (UUID_RE.test(String(gateId || ''))) {
