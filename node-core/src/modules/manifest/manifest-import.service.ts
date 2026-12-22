@@ -135,7 +135,7 @@ export class ManifestImportService {
       ? await this.repository.findBusyContainers([...containers.keys()])
       : new Map();
     const dirConflicts = this.repository.findDirectionConflicts
-      ? await this.repository.findDirectionConflicts([...containers.keys()], rows[0]?.direction)
+      ? await this.repository.findDirectionConflicts([...containers.keys()], rows[0]?.direction, undefined, [...bills.keys()])
       : new Map();
     const usedBills = new Set(await this.repository.usedBillNumbers(owner, [...bills.keys()]));
     rows.forEach(row => {
