@@ -41,10 +41,10 @@ export class TerminalOperationsService {
         WHERE rs.container_id=e.container_id AND rs.session_status IN ('ACTIVE','AWAITING_POWER')
         ORDER BY (rs.session_status='ACTIVE') DESC LIMIT 1
       ) reefer ON true
-      -- Báo cáo hư hỏng mức nặng/nghiêm trọng chưa xử lý xong sau khi cont vào cảng: giữ cont, không xếp tàu
+      -- Báo cáo hư hỏng từ mức vừa trở lên chưa xử lý xong sau khi cont vào cảng: giữ cont, không xếp tàu
       LEFT JOIN LATERAL (
         SELECT r.code, r.severity FROM yard_incident_reports r
-        WHERE upper(r.container_no)=upper(e.container_no) AND r.status<>'RESOLVED' AND r.severity IN ('HIGH','CRITICAL')
+        WHERE upper(r.container_no)=upper(e.container_no) AND r.status<>'RESOLVED' AND r.severity IN ('MEDIUM','HIGH','CRITICAL')
           AND (r.details->>'kind'='CONTAINER_DAMAGE' OR r.incident_type ILIKE 'Hư hỏng container%')
           AND (e.gate_in_at IS NULL OR r.reported_at>=e.gate_in_at)
         ORDER BY r.reported_at DESC LIMIT 1

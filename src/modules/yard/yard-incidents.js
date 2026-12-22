@@ -166,7 +166,7 @@ async function createReport(user, body = {}, { assessDamage = true } = {}) {
   const report = await sign(row);
   try { emitToDispatchers('yard_incident:new', report); } catch { /* realtime không làm hỏng việc lưu báo cáo */ }
   await notifyDispatchers(report);
-  // Hư hỏng container: KHÔNG tự tính phí. Chiều nhập chờ Dispatcher duyệt phí; chiều xuất giữ cont (nặng) và báo các bên.
+  // Hư hỏng container: KHÔNG tự tính phí. Chiều nhập chờ Dispatcher duyệt phí; chiều xuất giữ cont (từ mức vừa) và báo các bên.
   if (!assessDamage || !isDamageReport(row)) return report;
   try {
     const assessed = await assessDamageReport(row);
@@ -178,7 +178,8 @@ async function createReport(user, body = {}, { assessDamage = true } = {}) {
 }
 
 const isDamageReport = (row) => row?.details?.kind === 'CONTAINER_DAMAGE' || /hư hỏng container/i.test(String(row?.incident_type || ''));
-const HOLD_SEVERITIES = ['HIGH', 'CRITICAL'];
+// Hư hỏng từ mức Vừa trở lên: giữ cont xuất, không xếp tàu đến khi Dispatcher xử lý xong (mức Nhẹ chỉ báo Dispatcher).
+const HOLD_SEVERITIES = ['MEDIUM', 'HIGH', 'CRITICAL'];
 
 /** Chiều của container tại thời điểm báo hư hỏng: booking lấy cont (nhập) đang hiệu lực hoặc hồ sơ xuất chưa lên tàu. */
 async function damageContext(containerNo) {
@@ -212,7 +213,7 @@ async function saveDetails(id, patch) {
   return row;
 }
 
-/** Ghi nhận hư hỏng theo chiều: nhập -> chờ Dispatcher duyệt phí; xuất -> giữ cont (mức nặng) và thông báo vận tải + hãng tàu. */
+/** Ghi nhận hư hỏng theo chiều: nhập -> chờ Dispatcher duyệt phí; xuất -> giữ cont (từ mức vừa) và thông báo vận tải + hãng tàu. */
 async function assessDamageReport(row) {
   const ctx = await damageContext(row.container_no);
   if (!ctx) return null;
@@ -233,7 +234,7 @@ async function notifyExportParties(row, ctx, loadingHold) {
   try {
     const title = `Container ${row.container_no} bị hư hỏng${loadingHold ? ' – tạm giữ, chưa xếp tàu' : ''}`;
     const message = `${row.incident_type}. ${String(row.description || '').slice(0, 240)}${loadingHold
-      ? ' Container hư hỏng mức nặng nên cảng tạm giữ, không xếp lên tàu cho đến khi sửa chữa hoặc đổi container.' : ''}`;
+      ? ' Container hư hỏng từ mức vừa trở lên nên cảng tạm giữ, không xếp lên tàu cho đến khi sửa chữa hoặc đổi container.' : ''}`;
     const data = JSON.stringify({ incidentId: row.id, code: row.code, containerNo: row.container_no, severity: row.severity, loadingHold });
     if (ctx.carrierId) {
       await sequelize.query(
