@@ -71,6 +71,12 @@ function startDispatchRealtime() {
   const syncTimer = setInterval(syncBookings, 30000);
   syncTimer.unref();
   syncBookings();
-  return () => { clearInterval(timer); clearInterval(syncTimer); };
+  // Lệnh lấy hàng về của cont rớt tàu quá hạn mà chưa ra cổng: báo Dispatcher một lần (hàm DB tự chống gửi trùng)
+  const { sequelize } = require('../../config/database');
+  const overdueTimer = setInterval(() => {
+    sequelize.query('SELECT notify_overdue_export_takebacks()', { logging: false }).catch(() => {});
+  }, 5 * 60 * 1000);
+  overdueTimer.unref();
+  return () => { clearInterval(timer); clearInterval(syncTimer); clearInterval(overdueTimer); };
 }
 module.exports = { pumpDispatchEvents, startDispatchRealtime };
