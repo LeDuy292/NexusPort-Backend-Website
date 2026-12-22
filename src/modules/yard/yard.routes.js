@@ -85,6 +85,9 @@ router.get('/incident-reports', authenticate, authorize('Dispatcher', 'Administr
   incidentHandler((req) => require('./yard-incidents').listReports(req.query)));
 router.patch('/incident-reports/:id', authenticate, authorize('Dispatcher', 'Administrator'),
   incidentHandler((req) => require('./yard-incidents').updateStatus(incidentActor(req), req.params.id, req.body)));
+// Dispatcher duyệt / không tính phí hư hỏng container chiều nhập (phí chỉ được tạo sau khi duyệt)
+router.post('/incident-reports/:id/damage-charge', authenticate, authorize('Dispatcher', 'Administrator'),
+  incidentHandler((req) => require('./yard-incidents').decideDamageCharge(incidentActor(req), req.params.id, req.body)));
 
 // Xung đột vị trí đặt chỗ: quét ngay (tự động vẫn chạy nền) và Dispatcher chấp nhận ô đề xuất.
 router.post('/slot-conflicts/check', authenticate, authorize('Dispatcher', 'Administrator', 'Yard Operator'),

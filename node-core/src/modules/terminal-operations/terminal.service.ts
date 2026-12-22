@@ -20,7 +20,8 @@ export class TerminalOperationsService {
         WHERE b.status NOT IN ('Cancelled','Rejected') OR e.departure_outcome IS NOT NULL ORDER BY e.container_no,e.id` : `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
       export_departure_at_port(e.id) AS received_at_port,
       c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot,
-      reefer.session_status AS reefer_power_status, reefer.plug_code AS reefer_plug_code
+      reefer.session_status AS reefer_power_status, reefer.plug_code AS reefer_plug_code,
+      damage.code AS damage_hold_code, damage.severity AS damage_hold_severity
       FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
       JOIN containers c ON c.id=e.container_id
       -- Cont lạnh: phiên cấp điện còn mở (đang cắm điện ACTIVE hoặc mới giữ ổ AWAITING_POWER)
@@ -30,6 +31,14 @@ export class TerminalOperationsService {
         WHERE rs.container_id=e.container_id AND rs.session_status IN ('ACTIVE','AWAITING_POWER')
         ORDER BY (rs.session_status='ACTIVE') DESC LIMIT 1
       ) reefer ON true
+      -- Báo cáo hư hỏng mức nặng/nghiêm trọng chưa xử lý xong sau khi cont vào cảng: giữ cont, không xếp tàu
+      LEFT JOIN LATERAL (
+        SELECT r.code, r.severity FROM yard_incident_reports r
+        WHERE upper(r.container_no)=upper(e.container_no) AND r.status<>'RESOLVED' AND r.severity IN ('HIGH','CRITICAL')
+          AND (r.details->>'kind'='CONTAINER_DAMAGE' OR r.incident_type ILIKE 'Hư hỏng container%')
+          AND (e.gate_in_at IS NULL OR r.reported_at>=e.gate_in_at)
+        ORDER BY r.reported_at DESC LIMIT 1
+      ) damage ON true
       LEFT JOIN LATERAL (
         SELECT visit.id AS visit_id,visit.visit_status,p.id AS position_id,p.slot_id,
           CASE WHEN p.id IS NOT NULL THEN concat(block.code,'-',lpad(s.bay::text,2,'0'),'-',lpad(s.row_no::text,2,'0'),'-',s.tier) END AS yard_slot
