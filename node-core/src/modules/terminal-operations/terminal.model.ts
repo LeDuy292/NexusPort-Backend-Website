@@ -44,6 +44,8 @@ export function readinessReasons(c: Document, arrived: boolean, departed: boolea
   if (!(Number(c.vgm_kg) > 0) || !c.seal_number) reasons.push('Thiếu VGM hoặc số seal');
   if (!c.visit_id || !c.position_id || c.visit_status !== 'active' || c.physical_status !== 'in_yard') reasons.push('Chưa hạ bãi đúng lượt tiếp nhận');
   if (!arrived) reasons.push('Chưa xác nhận tàu cập cảng');
+  if (c.rollover_fee_code)
+    reasons.unshift(`Còn phí lưu bãi do rớt tàu chưa thanh toán (${c.rollover_fee_code} · ${Number(c.rollover_fee_amount || 0).toLocaleString('vi-VN')} đ): chủ hàng cần thanh toán trước khi xếp lên chuyến này`);
   if (c.damage_hold_code)
     reasons.unshift(`Container hư hỏng ${c.damage_hold_severity === 'CRITICAL' ? 'nghiêm trọng' : 'nặng'} (${c.damage_hold_code}): cảng tạm giữ, cần sửa chữa hoặc đổi container; Dispatcher đánh dấu sự cố đã xử lý thì mới xếp tàu được`);
   if (c.reefer_power_status === 'ACTIVE')

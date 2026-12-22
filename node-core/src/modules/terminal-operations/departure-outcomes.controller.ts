@@ -2,7 +2,7 @@ import { Router, Request } from 'express';
 import jwt, { JwtPayload } from 'jsonwebtoken';
 import { z } from 'zod';
 import { query } from '../../infrastructure/database/db';
-import { ForbiddenError, NotFoundError, UnauthorizedError, ValidationError } from '../../shared/errors/app-error';
+import { ConflictError, ForbiddenError, NotFoundError, UnauthorizedError, ValidationError } from '../../shared/errors/app-error';
 import { sendSuccess } from '../../shared/utils/response';
 
 const staff = ['Dispatcher','Administrator','Admin','Yard Operator','Gate Officer'];
@@ -34,6 +34,18 @@ export function createDepartureOutcomesRouter(execute = query) {
       o.container_no AS "containerNumber",o.outcome,o.reason,o.recorded_at AS "recordedAt",o.yard_location AS "recordedYardLocation",
       o.fee_policy AS "feePolicy",b.booking_no AS "bookingNumber",v.vessel_name AS "vesselName",v.voyage_number AS "voyageNumber",
       v.departed_at AS "departedAt",c.status::text AS "physicalStatus",
+      o.recorded_at + interval '3 days' AS "decisionDeadline",
+      CASE WHEN o.outcome='RETAINED_AT_PORT' THEN export_rollover_payer(o.export_container_id) END AS "payerPreview",
+      CASE WHEN o.outcome='RETAINED_AT_PORT' THEN export_rollover_in_yard(o.container_id,o.visit_ids) ELSE false END AS "inYard",
+      (SELECT jsonb_build_object('id',r.id,'decision',r.decision,'status',r.status,'payer',r.payer,'payerCauses',r.payer_causes,
+          'note',r.note,'requestedAt',r.requested_at,'decidedAt',r.decided_at,'decisionNote',r.decision_note,
+          'toVoyage',CASE WHEN tv.id IS NOT NULL THEN jsonb_build_object('id',tv.id,'vesselName',tv.vessel_name,'voyageNumber',tv.voyage_number,'etd',tv.etd,'cyCutoff',tv.cy_cutoff) END,
+          'newBookingNo',nb.booking_no,'storageDays',r.storage_days,'storageFee',r.storage_fee_vnd,'storageChargeCode',r.storage_charge_code,
+          'storageChargeStatus',(SELECT ch.status FROM yard_shifting_charges ch WHERE ch.code=r.storage_charge_code))
+        FROM export_rollover_requests r LEFT JOIN export_voyages tv ON tv.id=r.to_voyage_id LEFT JOIN export_bookings nb ON nb.id=r.new_export_booking_id
+        WHERE r.outcome_id=o.id ORDER BY r.requested_at DESC LIMIT 1) AS rollover,
+      (SELECT COALESCE(jsonb_agg(jsonb_build_object('decision',r.decision,'status',r.status,'requestedAt',r.requested_at,'decidedAt',r.decided_at,'decisionNote',r.decision_note) ORDER BY r.requested_at DESC),'[]'::jsonb)
+        FROM export_rollover_requests r WHERE r.outcome_id=o.id) AS "rolloverHistory",
       (SELECT concat_ws('.',bl.code,lpad(s.bay::text,2,'0'),lpad(s.row_no::text,2,'0'),s.tier)
         FROM container_positions p JOIN yard_slots s ON s.id=p.slot_id JOIN yard_blocks bl ON bl.id=s.block_id
         JOIN container_visits cv ON cv.id=ANY(o.visit_ids) AND cv.container_id=p.container_id AND cv.visit_status='active'
@@ -68,5 +80,53 @@ export function createDepartureOutcomesRouter(execute = query) {
   };
   router.get('/',async(req,res,next)=>{try{sendSuccess(res,await read(req))}catch(e){next(e)}});
   router.get('/:id',async(req,res,next)=>{try{sendSuccess(res,await read(req,req.params.id))}catch(e){next(e)}});
+
+  // ---- Xử lý cont rớt tàu: chủ hàng chọn, hãng tàu xác nhận. Kiểm tra nghiệp vụ & quyền nằm trong hàm DB (migration 114).
+  const rate20=Number(process.env.ROLLOVER_STORAGE_FEE_PER_DAY_20||50000), rate40=Number(process.env.ROLLOVER_STORAGE_FEE_PER_DAY_40||100000);
+  const freeDays=Number(process.env.FREE_STORAGE_DAYS||5);
+  const business=async<T>(fn:()=>Promise<T>)=>{
+    try { return await fn(); }
+    catch(e:any){ if(['P0001','23514','23505'].includes(e?.code)) throw new ConflictError(e.code==='23505'?'Container đã có yêu cầu xử lý đang chờ hoặc đã được duyệt.':e.message); throw e; }
+  };
+  const uuid=(v:unknown,label:string)=>{const p=z.string().uuid().safeParse(v); if(!p.success) throw new ValidationError(`${label} không hợp lệ.`); return p.data;};
+  // Chuyến thay thế chủ hàng được chọn: kiểm tra bằng cùng hàm DB dùng khi gửi/duyệt; kèm phí lưu bãi dự kiến nếu lỗi phía chủ hàng.
+  router.get('/:id/voyages',async(req:AuthorizedRequest,res,next)=>{try{
+    const item:any=await read(req,req.params.id);
+    if(item.outcome!=='RETAINED_AT_PORT') return sendSuccess(res,{items:[]});
+    const rows=(await execute(`SELECT v.id,v.vessel_name AS "vesselName",v.voyage_number AS "voyageNumber",v.etd,v.cy_cutoff AS "cyCutoff",v.port_of_discharge AS "portOfDischarge",
+        CASE WHEN ($2::jsonb->>'payer')='CARRIER' THEN greatest(0,ceil(extract(epoch FROM (v.etd-greatest(o.recorded_at,COALESCE(e.gate_in_at,o.recorded_at)+make_interval(days=>$3::int))))/86400.0))::int ELSE 0 END AS "storageDays",
+        CASE WHEN left(e.type_code,1)='2' THEN $4::numeric ELSE $5::numeric END AS "ratePerDay"
+      FROM terminal_departure_outcomes o JOIN export_booking_containers e ON e.id=o.export_container_id JOIN export_bookings b ON b.id=o.export_booking_id
+      JOIN export_voyages v ON export_rollover_voyage_ok(o.voyage_id,v.id,b.port_of_discharge) IS NULL
+      WHERE o.id=$1 ORDER BY v.etd`,[item.id,JSON.stringify(item.payerPreview||{}),freeDays,rate20,rate40])).rows
+      .map((r:any)=>({...r,estimatedStorageFee:Number(r.storageDays)*Number(r.ratePerDay)}));
+    sendSuccess(res,{items:rows});
+  }catch(e){next(e)}});
+  router.post('/:id/rollover',async(req:AuthorizedRequest,res,next)=>{try{
+    const actor=req.departureUser!; if(!carriers.includes(actor.role)) throw new ForbiddenError('Chỉ công ty vận tải (chủ hàng) được chọn hướng xử lý.');
+    const id=uuid(req.params.id,'Mã đối soát');
+    const body=z.object({decision:z.enum(['NEXT_VOYAGE','TAKE_BACK']),toVoyageId:z.string().uuid().nullish(),note:z.string().max(500).nullish()}).safeParse(req.body||{});
+    if(!body.success) throw new ValidationError('Chọn hướng xử lý hợp lệ (đi chuyến sau kèm chuyến tàu, hoặc lấy hàng về).');
+    const out=await business(()=>execute('SELECT request_export_rollover($1,$2,$3,$4,$5) AS id',[id,body.data.decision,body.data.toVoyageId??null,actor.id,body.data.note??null]));
+    sendSuccess(res,{requestId:out.rows[0].id,item:await read(req,id)});
+  }catch(e){next(e)}});
+  router.post('/:id/rollover/cancel',async(req:AuthorizedRequest,res,next)=>{try{
+    const actor=req.departureUser!; if(!carriers.includes(actor.role)) throw new ForbiddenError();
+    const id=uuid(req.params.id,'Mã đối soát');
+    const r=(await execute(`SELECT id FROM export_rollover_requests WHERE outcome_id=$1 AND status='PENDING_LINE'`,[id])).rows[0];
+    if(!r) throw new ConflictError('Không có yêu cầu đang chờ hãng tàu xác nhận để hủy.');
+    await business(()=>execute('SELECT cancel_export_rollover($1,$2)',[r.id,actor.id]));
+    sendSuccess(res,{item:await read(req,id)});
+  }catch(e){next(e)}});
+  router.post('/:id/rollover/decision',async(req:AuthorizedRequest,res,next)=>{try{
+    const actor=req.departureUser!; if(actor.role!=='Shipping Line') throw new ForbiddenError('Chỉ hãng tàu được xác nhận yêu cầu.');
+    const id=uuid(req.params.id,'Mã đối soát');
+    const body=z.object({approve:z.boolean(),note:z.string().max(500).nullish()}).safeParse(req.body||{});
+    if(!body.success) throw new ValidationError('Chọn xác nhận hoặc từ chối.');
+    const r=(await execute(`SELECT id FROM export_rollover_requests WHERE outcome_id=$1 AND status='PENDING_LINE'`,[id])).rows[0];
+    if(!r) throw new ConflictError('Không có yêu cầu đang chờ xác nhận.');
+    const out=await business(()=>execute('SELECT decide_export_rollover($1,$2,$3,$4,$5,$6,$7) AS result',[r.id,actor.id,body.data.approve,body.data.note??null,rate20,rate40,freeDays]));
+    sendSuccess(res,{result:out.rows[0].result,item:await read(req,id)});
+  }catch(e){next(e)}});
   return router;
 }
