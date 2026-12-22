@@ -12,9 +12,20 @@ router.get('/layout', authenticate,
   authorize('Yard Operator', 'Dispatcher', 'Administrator', 'Gate Officer'),
   async (_req, res, next) => {
     try {
-      const { getLayoutSnapshot } = require('./yard-layout');
+      const { getLayoutResponseBody } = require('./yard-layout');
       res.set('Cache-Control', 'no-store');
-      res.json({ success: true, data: await getLayoutSnapshot() });
+      res.type('application/json').send(await getLayoutResponseBody());
+    } catch (error) { next(error); }
+  });
+
+// Xe đang trong cảng và ô bãi xe đang lấy/hạ cont (dữ liệu nhỏ, để vẽ chấm xe trên sơ đồ bãi)
+router.get('/trucks-in-yard', authenticate,
+  authorize('Yard Operator', 'Dispatcher', 'Administrator', 'Gate Officer'),
+  async (_req, res, next) => {
+    try {
+      const { getTrucksInYard } = require('./yard-trucks');
+      res.set('Cache-Control', 'no-store');
+      res.json({ success: true, data: await getTrucksInYard() });
     } catch (error) { next(error); }
   });
 
