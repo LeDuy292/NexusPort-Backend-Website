@@ -19,9 +19,17 @@ export class TerminalOperationsService {
         FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
         WHERE b.status NOT IN ('Cancelled','Rejected') OR e.departure_outcome IS NOT NULL ORDER BY e.container_no,e.id` : `SELECT e.*, b.voyage_id,b.booking_no,b.status AS booking_status,b.port_status,
       export_departure_at_port(e.id) AS received_at_port,
-      c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot
+      c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot,
+      reefer.session_status AS reefer_power_status, reefer.plug_code AS reefer_plug_code
       FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
       JOIN containers c ON c.id=e.container_id
+      -- Cont lạnh: phiên cấp điện còn mở (đang cắm điện ACTIVE hoặc mới giữ ổ AWAITING_POWER)
+      LEFT JOIN LATERAL (
+        SELECT rs.session_status::text AS session_status, rp.plug_code FROM reefer_power_sessions rs
+        LEFT JOIN reefer_plugs rp ON rp.id=rs.plug_id
+        WHERE rs.container_id=e.container_id AND rs.session_status IN ('ACTIVE','AWAITING_POWER')
+        ORDER BY (rs.session_status='ACTIVE') DESC LIMIT 1
+      ) reefer ON true
       LEFT JOIN LATERAL (
         SELECT visit.id AS visit_id,visit.visit_status,p.id AS position_id,p.slot_id,
           CASE WHEN p.id IS NOT NULL THEN concat(block.code,'-',lpad(s.bay::text,2,'0'),'-',lpad(s.row_no::text,2,'0'),'-',s.tier) END AS yard_slot
@@ -179,6 +187,22 @@ export class TerminalOperationsService {
     if (departed?.departed_at) throw new ConflictError('Tàu đã rời cảng.');
     await client.query(`UPDATE export_voyages SET status='Loading',version=version+1 WHERE id=$1 AND status<>'Loading'`, [call.exportVoyageId]);
     const ids = selected.map(c => c.id), positions = selected.map(c => c.position_id), visits = selected.map(c => c.visit_id);
+    // Cont lạnh phải ngắt nguồn điện trước khi nâng lên tàu (lý do chặn đã chặn phiên ACTIVE; kiểm tra lại trong giao dịch).
+    const reeferIds = selected.map(c => c.container_id);
+    const plugged = (await client.query(`SELECT c.container_no, rp.plug_code FROM reefer_power_sessions rs
+      JOIN containers c ON c.id=rs.container_id LEFT JOIN reefer_plugs rp ON rp.id=rs.plug_id
+      WHERE rs.container_id=ANY($1::uuid[]) AND rs.session_status='ACTIVE'`, [reeferIds])).rows;
+    if (plugged.length) throw new ConflictError(plugged.map(r => `${r.container_no}: cont lạnh đang cắm điện tại ổ ${r.plug_code || '—'}, cần ngắt nguồn điện trước khi xếp lên tàu`).join('; '));
+    // Mới giữ ổ, chưa cắm điện: trả ổ cắm và hủy phiên chờ để ổ không bị kẹt sau khi cont rời bãi.
+    const released = await client.query(`UPDATE reefer_power_sessions SET session_status='CANCELLED',is_active=false,ended_at=now(),
+        termination_reason='Container xếp lên tàu trước khi cắm điện',updated_at=now()
+      WHERE container_id=ANY($1::uuid[]) AND session_status='AWAITING_POWER' RETURNING plug_id,request_id`, [reeferIds]);
+    if (released.rows.length) {
+      await client.query(`UPDATE reefer_plugs SET usage_status='AVAILABLE',is_available=(technical_status='HEALTHY'),updated_at=now()
+        WHERE id=ANY($1::uuid[]) AND usage_status='RESERVED'`, [released.rows.map(r => r.plug_id).filter(Boolean)]);
+      await client.query(`UPDATE reefer_power_requests SET status='CANCELLED',cancelled_reason='Container xếp lên tàu trước khi cắm điện',updated_at=now()
+        WHERE id=ANY($1::uuid[]) AND status='ASSIGNED'`, [released.rows.map(r => r.request_id).filter(Boolean)]);
+    }
     const containers = selected.map(c => c.container_id), slots = selected.map(c => c.slot_id), numbers = selected.map(c => c.container_no);
     await client.query(`UPDATE export_booking_containers SET status='Loaded',loaded_at=now() WHERE id=ANY($1::uuid[])`, [ids]);
     const removed = await client.query('UPDATE container_positions SET is_current=false,removed_at=now() WHERE id=ANY($1::uuid[]) AND is_current', [positions]);
