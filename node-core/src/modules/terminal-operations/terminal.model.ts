@@ -47,7 +47,7 @@ export function readinessReasons(c: Document, arrived: boolean, departed: boolea
   if (c.rollover_fee_code)
     reasons.unshift(`Còn phí lưu bãi do rớt tàu chưa thanh toán (${c.rollover_fee_code} · ${Number(c.rollover_fee_amount || 0).toLocaleString('vi-VN')} đ): chủ hàng cần thanh toán trước khi xếp lên chuyến này`);
   if (c.damage_hold_code)
-    reasons.unshift(`Container hư hỏng ${c.damage_hold_severity === 'CRITICAL' ? 'nghiêm trọng' : 'nặng'} (${c.damage_hold_code}): cảng tạm giữ, cần sửa chữa hoặc đổi container; Dispatcher đánh dấu sự cố đã xử lý thì mới xếp tàu được`);
+    reasons.unshift(`Container hư hỏng ${c.damage_hold_severity === 'CRITICAL' ? 'nghiêm trọng' : c.damage_hold_severity === 'MEDIUM' ? 'mức vừa' : 'nặng'} (${c.damage_hold_code}): cảng tạm giữ, cần sửa chữa hoặc đổi container; Dispatcher đánh dấu sự cố đã xử lý thì mới xếp tàu được`);
   if (c.reefer_power_status === 'ACTIVE')
     reasons.unshift(`Cont lạnh đang cắm điện tại ổ ${c.reefer_plug_code || '—'}: cần ngắt nguồn điện (kết thúc phiên cấp điện ở trang Quản lý cont lạnh) trước khi xếp lên tàu`);
   return reasons;
