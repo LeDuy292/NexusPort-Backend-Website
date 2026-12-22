@@ -76,7 +76,8 @@ export function createManifestRouter(repository = new ManifestRepository()): Rou
     try {
       const id = String(req.params.id || '').trim();
       const bookings = Array.isArray(req.body.bookings) ? req.body.bookings : [];
-      sendSuccess(res, await repository.savePortBookings(id, bookings));
+      const canApprove = req.userRole === 'Dispatcher' || req.userRole === 'Administrator';
+      sendSuccess(res, await repository.savePortBookings(id, bookings, canApprove));
     } catch (e) { next(e); }
   });
 
