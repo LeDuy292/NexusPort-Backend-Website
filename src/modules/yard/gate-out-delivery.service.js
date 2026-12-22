@@ -475,7 +475,12 @@ class GateOutDeliveryService {
       checks.shiftingFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí đảo container chưa thanh toán.' };
     }
 
-    if (unpaidCharges.damageCount > 0) {
+    const pendingDamage = await require('./yard-incidents').pendingDamageApprovals(targetCont);
+    if (unpaidCharges.damageCount === 0 && pendingDamage.length > 0) {
+      const pendText = `Container có ${pendingDamage.length} báo cáo hư hỏng (${pendingDamage.map((p) => p.code).join(', ')}) đang chờ Dispatcher duyệt phí. Chưa cho ra cổng đến khi Dispatcher quyết định.`;
+      checks.damageFeeValid = { pass: false, status: 'PENDING_APPROVAL', reason: pendText, codes: pendingDamage.map((p) => p.code) };
+      failureReasons.push(`[Phí hư hỏng container]: ${pendText}`);
+    } else if (unpaidCharges.damageCount > 0) {
       const dmgText = `Còn ${unpaidCharges.damageCount} khoản phí hư hỏng container chưa thanh toán (${unpaidCharges.damageAmount.toLocaleString('vi-VN')} đ). Đã gửi yêu cầu thanh toán về Công ty vận tải; chỉ được xuất cổng sau khi thanh toán đủ.`;
       checks.damageFeeValid = {
         pass: false,
@@ -648,7 +653,8 @@ class GateOutDeliveryService {
       try {
         const sc = require('./yard-shifting-charges');
         const existingUnpaid = await sc.unpaidForContainer(yardReq.container_id);
-        if (existingUnpaid.damageCount === 0) {
+        const pendingDamage = await require('./yard-incidents').pendingDamageApprovals(yardReq.container_id);
+        if (existingUnpaid.damageCount === 0 && pendingDamage.length === 0) {
           const firstDmg = Array.isArray(damageDetails) && damageDetails[0] ? damageDetails[0] : {};
           const rawSev = String(firstDmg.severity || '').toLowerCase();
           const sevApi = rawSev.includes('nghiêm') || rawSev.includes('critical') ? 'CRITICAL'
@@ -927,6 +933,13 @@ class GateOutDeliveryService {
 
     // Phí hư hỏng & phí đảo container chiều xuất phải thanh toán đủ mới cho ra cổng
     const unpaidCharges = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
+    const pendingDamage = await require('./yard-incidents').pendingDamageApprovals(targetCont);
+    if (pendingDamage.length > 0) {
+      const err = new Error(`Container ${targetCont} có báo cáo hư hỏng (${pendingDamage.map((p) => p.code).join(', ')}) đang chờ Dispatcher duyệt phí. Chưa cho ra cổng.`);
+      err.statusCode = 409;
+      err.code = 'DAMAGE_FEE_PENDING_APPROVAL';
+      throw err;
+    }
     if (unpaidCharges.damageCount > 0) {
       const err = new Error(`Container ${targetCont} còn ${unpaidCharges.damageCount} khoản phí hư hỏng container chưa thanh toán (${unpaidCharges.damageAmount.toLocaleString('vi-VN')} đ). Công ty vận tải cần thanh toán xong mới được cho xuất cổng.`);
       err.statusCode = 409;

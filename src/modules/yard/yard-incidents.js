@@ -166,14 +166,146 @@ async function createReport(user, body = {}, { assessDamage = true } = {}) {
   const report = await sign(row);
   try { emitToDispatchers('yard_incident:new', report); } catch { /* realtime không làm hỏng việc lưu báo cáo */ }
   await notifyDispatchers(report);
-  // Nếu là báo cáo hư hỏng container thuộc chiều nhập (pickup) -> tự động tính phí hư hỏng & gửi về Transport Company thanh toán
-  let damageCharge = null;
+  // Hư hỏng container: KHÔNG tự tính phí. Chiều nhập chờ Dispatcher duyệt phí; chiều xuất giữ cont (nặng) và báo các bên.
+  if (!assessDamage || !isDamageReport(row)) return report;
   try {
-    damageCharge = assessDamage ? await require('./yard-shifting-charges').createDamageChargeForIncident(row) : null;
+    const assessed = await assessDamageReport(row);
+    return assessed ? await sign(assessed) : report;
   } catch (err) {
-    console.warn('[YardIncident] Không tạo được phí hư hỏng container:', err.message);
+    console.warn('[YardIncident] Không phân loại được hư hỏng container:', err.message);
+    return report;
   }
-  return damageCharge ? { ...report, damageCharge } : report;
+}
+
+const isDamageReport = (row) => row?.details?.kind === 'CONTAINER_DAMAGE' || /hư hỏng container/i.test(String(row?.incident_type || ''));
+const HOLD_SEVERITIES = ['HIGH', 'CRITICAL'];
+
+/** Chiều của container tại thời điểm báo hư hỏng: booking lấy cont (nhập) đang hiệu lực hoặc hồ sơ xuất chưa lên tàu. */
+async function damageContext(containerNo) {
+  const no = String(containerNo || '').trim().toUpperCase();
+  if (!no) return null;
+  const [pickup] = await sequelize.query(
+    `SELECT b.id, b.booking_code, b.carrier_id FROM bookings b JOIN booking_containers bc ON bc.booking_id = b.id JOIN containers c ON c.id = bc.container_id
+      WHERE upper(c.container_no) = :no AND b.booking_type::text = 'pickup' AND b.status::text NOT IN ('canceled','rejected','expired','completed')
+      ORDER BY b.created_at DESC LIMIT 1`, { replacements: { no }, type: QueryTypes.SELECT });
+  if (pickup) return { direction: 'IMPORT', bookingId: pickup.id, bookingCode: pickup.booking_code, carrierId: pickup.carrier_id };
+  const [exp] = await sequelize.query(
+    `SELECT eb.booking_no, eb.shipping_line_id, eb.line_user_id,
+            (SELECT b.carrier_id FROM bookings b JOIN booking_containers bc ON bc.booking_id = b.id JOIN containers c ON c.id = bc.container_id
+              WHERE upper(c.container_no) = :no AND b.booking_type::text = 'dropoff' AND b.status::text NOT IN ('canceled','rejected','expired')
+              ORDER BY b.created_at DESC LIMIT 1) AS carrier_id,
+            (SELECT b.booking_code FROM bookings b JOIN booking_containers bc ON bc.booking_id = b.id JOIN containers c ON c.id = bc.container_id
+              WHERE upper(c.container_no) = :no AND b.booking_type::text = 'dropoff' AND b.status::text NOT IN ('canceled','rejected','expired')
+              ORDER BY b.created_at DESC LIMIT 1) AS gate_booking
+       FROM export_booking_containers e JOIN export_bookings eb ON eb.id = e.export_booking_id
+      WHERE upper(e.container_no) = :no AND e.status NOT IN ('Loaded','Excluded','Rolled') AND eb.status NOT IN ('Cancelled','Rejected')
+      ORDER BY eb.created_at DESC LIMIT 1`, { replacements: { no }, type: QueryTypes.SELECT });
+  if (exp) return { direction: 'EXPORT', bookingCode: exp.gate_booking || exp.booking_no, exportBookingNo: exp.booking_no,
+    carrierId: exp.carrier_id, shippingLineId: exp.shipping_line_id, lineUserId: exp.line_user_id };
+  return null;
+}
+
+async function saveDetails(id, patch) {
+  const [row] = await sequelize.query(
+    `UPDATE yard_incident_reports SET details = COALESCE(details, '{}'::jsonb) || CAST(:patch AS jsonb) WHERE id = :id RETURNING *`,
+    { replacements: { id, patch: JSON.stringify(patch) }, type: QueryTypes.SELECT });
+  return row;
+}
+
+/** Ghi nhận hư hỏng theo chiều: nhập -> chờ Dispatcher duyệt phí; xuất -> giữ cont (mức nặng) và thông báo vận tải + hãng tàu. */
+async function assessDamageReport(row) {
+  const ctx = await damageContext(row.container_no);
+  if (!ctx) return null;
+  const severity = String(row.severity || 'MEDIUM').toUpperCase();
+  if (ctx.direction === 'IMPORT') {
+    const proposedAmount = require('./yard-shifting-charges').damageFeeFor(severity);
+    return saveDetails(row.id, { direction: 'IMPORT', bookingCode: ctx.bookingCode,
+      damageCharge: { status: 'PENDING_APPROVAL', proposedSeverity: severity, proposedAmount } });
+  }
+  const loadingHold = HOLD_SEVERITIES.includes(severity);
+  const saved = await saveDetails(row.id, { direction: 'EXPORT', bookingCode: ctx.bookingCode, exportBookingNo: ctx.exportBookingNo, loadingHold });
+  await notifyExportParties(saved, ctx, loadingHold);
+  return saved;
+}
+
+/** Thông báo hư hỏng chiều xuất cho Công ty vận tải và Hãng tàu (không thu phí). */
+async function notifyExportParties(row, ctx, loadingHold) {
+  try {
+    const title = `Container ${row.container_no} bị hư hỏng${loadingHold ? ' – tạm giữ, chưa xếp tàu' : ''}`;
+    const message = `${row.incident_type}. ${String(row.description || '').slice(0, 240)}${loadingHold
+      ? ' Container hư hỏng mức nặng nên cảng tạm giữ, không xếp lên tàu cho đến khi sửa chữa hoặc đổi container.' : ''}`;
+    const data = JSON.stringify({ incidentId: row.id, code: row.code, containerNo: row.container_no, severity: row.severity, loadingHold });
+    if (ctx.carrierId) {
+      await sequelize.query(
+        `INSERT INTO cargo_notifications (recipient_company_id, recipient_role, event_type, direction, priority, title, message, data,
+                                          action_type, action_label, action_url, document_type, document_id, dedup_key, created_at)
+         VALUES (:company, 'shipper', 'ContainerDamageReported', 'export', :priority, :title, :message, CAST(:data AS jsonb),
+                 'view', 'Xem chi tiết', NULL, 'yard_incident', :docId, :dedup, now()) ON CONFLICT DO NOTHING`,
+        { replacements: { company: ctx.carrierId, priority: loadingHold ? 'urgent' : 'normal', title, message, data,
+          docId: String(row.id), dedup: `damage-export:${row.id}:carrier` } });
+    }
+    const lineUsers = await sequelize.query(
+      `SELECT user_id FROM shipping_line_accounts WHERE shipping_line_id = :line UNION SELECT CAST(:lineUser AS uuid) WHERE :lineUser IS NOT NULL`,
+      { replacements: { line: ctx.shippingLineId || null, lineUser: ctx.lineUserId || null }, type: QueryTypes.SELECT });
+    for (const u of lineUsers.filter((x) => x.user_id)) {
+      await sequelize.query(
+        `INSERT INTO cargo_notifications (recipient_user_id, recipient_role, event_type, direction, priority, title, message, data,
+                                          action_type, action_label, action_url, document_type, document_id, dedup_key, created_at)
+         VALUES (:uid, 'shipping_line', 'ContainerDamageReported', 'export', :priority, :title, :message, CAST(:data AS jsonb),
+                 'view', 'Xem chi tiết', NULL, 'yard_incident', :docId, :dedup, now()) ON CONFLICT DO NOTHING`,
+        { replacements: { uid: u.user_id, priority: loadingHold ? 'urgent' : 'normal', title, message, data,
+          docId: String(row.id), dedup: `damage-export:${row.id}:${u.user_id}` } });
+    }
+  } catch (err) {
+    console.warn('[YardIncident] Không gửi được thông báo hư hỏng chiều xuất:', err.message);
+  }
+}
+
+/** Dispatcher duyệt (có thể chỉnh mức độ) hoặc không tính phí hư hỏng container chiều nhập. */
+async function decideDamageCharge(user, id, body = {}) {
+  await ensureTable();
+  if (!/^[0-9a-f-]{36}$/i.test(String(id))) throw fail('Mã báo cáo không hợp lệ.');
+  const approve = body.approve === true || String(body.decision || '').toUpperCase() === 'APPROVE';
+  const reject = body.approve === false || String(body.decision || '').toUpperCase() === 'REJECT';
+  if (!approve && !reject) throw fail('Chọn duyệt tính phí hoặc không tính phí.');
+  const name = user?.full_name || user?.fullName || user?.username || null;
+  const note = clean(body.note, 500) || null;
+  return sequelize.transaction(async (transaction) => {
+    const [row] = await sequelize.query('SELECT * FROM yard_incident_reports WHERE id = :id FOR UPDATE',
+      { replacements: { id }, type: QueryTypes.SELECT, transaction });
+    if (!row) throw fail('Báo cáo không tồn tại.', 404);
+    if (row.details?.damageCharge?.status !== 'PENDING_APPROVAL') throw fail('Báo cáo này không có phí hư hỏng đang chờ duyệt.', 409);
+    let decision;
+    if (approve) {
+      const severity = SEVERITIES.includes(String(body.severity || '').toUpperCase()) ? String(body.severity).toUpperCase() : String(row.severity || 'MEDIUM').toUpperCase();
+      const charge = await require('./yard-shifting-charges').createDamageChargeForIncident({ ...row, severity });
+      if (!charge) throw fail('Container không còn booking lấy cont chiều nhập đang hiệu lực; không thể tính phí.', 409);
+      decision = { ...row.details.damageCharge, status: 'APPROVED', severity, chargeCode: charge.code, amount: Number(charge.amount),
+        decidedBy: name, decidedAt: new Date().toISOString(), note };
+    } else {
+      decision = { ...row.details.damageCharge, status: 'REJECTED', decidedBy: name, decidedAt: new Date().toISOString(), note };
+    }
+    const [saved] = await sequelize.query(
+      `UPDATE yard_incident_reports SET details = COALESCE(details, '{}'::jsonb) || jsonb_build_object('damageCharge', CAST(:d AS jsonb)),
+              status = CASE WHEN status = 'NEW' THEN 'ACKNOWLEDGED' ELSE status END,
+              acknowledged_by_name = COALESCE(acknowledged_by_name, :name), acknowledged_at = COALESCE(acknowledged_at, now())
+        WHERE id = :id RETURNING *`,
+      { replacements: { id, d: JSON.stringify(decision), name }, type: QueryTypes.SELECT, transaction });
+    const report = await sign(saved);
+    transaction.afterCommit(() => { try { emitToDispatchers('yard_incident:updated', report); } catch { /* bỏ qua */ } });
+    return report;
+  });
+}
+
+/** Phí hư hỏng chiều nhập đang chờ Dispatcher duyệt của container (dùng để chặn ra cổng). */
+async function pendingDamageApprovals(containerNo) {
+  try {
+    await ensureTable();
+    return await sequelize.query(
+      `SELECT code, severity, (details->'damageCharge'->>'proposedAmount')::numeric AS amount FROM yard_incident_reports
+        WHERE upper(container_no) = :no AND details->'damageCharge'->>'status' = 'PENDING_APPROVAL'`,
+      { replacements: { no: String(containerNo || '').trim().toUpperCase() }, type: QueryTypes.SELECT });
+  } catch { return []; }
 }
 
 async function listReports({ status, limit } = {}) {
@@ -268,4 +400,5 @@ async function resolveReport(id, byName, note) {
   return report;
 }
 
-module.exports = { createReport, listReports, updateStatus, createSystemReport, findOpenSlotConflicts, getReportRow, resolveReport };
+module.exports = { createReport, listReports, updateStatus, createSystemReport, findOpenSlotConflicts, getReportRow, resolveReport,
+  decideDamageCharge, pendingDamageApprovals, damageContext };
