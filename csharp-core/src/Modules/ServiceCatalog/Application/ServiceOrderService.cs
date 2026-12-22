@@ -107,6 +107,14 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
             'requestedAt', rf.requested_at, 'cancelApprovedAt', rf.cancel_approved_at,
             'bankSubmittedAt', rf.bank_submitted_at, 'processedAt', rf.processed_at)
           FROM eport_service_refunds rf WHERE rf.draft_id=d.id ORDER BY rf.requested_at DESC LIMIT 1) AS refund,
+        (SELECT jsonb_build_object(
+            'id', cv.id, 'status', cv.customs_status, 'aiVerdict', cv.ai_verdict,
+            'ocrConfidence', cv.ocr_confidence, 'declarationNumber', cv.declaration_number,
+            'customsChannel', cv.customs_channel, 'clearanceStatus', cv.clearance_status,
+            'taxCode', cv.tax_code, 'verifiedAt', cv.verified_at, 'scannedAt', cv.scanned_at,
+            'dispatcherNote', cv.dispatcher_note, 'rejectReason', cv.reject_reason,
+            'documentFileName', cv.document_file_name, 'documentFileUrl', cv.document_file_url)
+          FROM eport_customs_verifications cv WHERE cv.draft_id=d.id LIMIT 1) AS "customsVerification",
         CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN bill.total ELSE r.total END AS total,r.currency,
         COALESCE(r.snapshot->>'pricingMode','LEGACY') AS "pricingMode",
         CASE WHEN r.snapshot->>'pricingMode'='DISPATCHER' THEN CASE WHEN o.status IN ('CANCELLED','REJECTED') THEN o.status WHEN bill.id IS NULL THEN 'AWAITING' ELSE 'PUBLISHED' END ELSE 'LEGACY' END AS "pricingStatus",
@@ -218,7 +226,20 @@ public sealed partial class ServiceOrderService(AppDbContext db, ICurrentUser us
             """;
         object?[] args = [!company.HasValue, company ?? Guid.Empty, "%" + term + "%", status, paymentStatus, flow];
         var count = (await Rows("SELECT count(*) AS total " + filter, ct, args))[0]["total"]!.GetValue<long>();
-        var rows = await Rows("SELECT " + OrderFields + "\n" + filter + " ORDER BY o.updated_at DESC,d.id LIMIT @p6 OFFSET @p7", ct,
+        var rows = await Rows("SELECT " + OrderFields + "\n" + filter + """
+            ORDER BY
+              CASE
+                WHEN o.status IN ('PENDING_APPROVAL', 'RECEIVED', 'CONFIRMED') THEN 0
+                WHEN o.status = 'DRAFT' THEN 1
+                WHEN o.status = 'APPROVED' THEN 2
+                WHEN o.status IN ('REJECTED', 'CANCELLED') THEN 3
+                ELSE 4
+              END ASC,
+              COALESCE(r.confirmed_at, d.created_at, o.updated_at) DESC,
+              o.updated_at DESC,
+              d.id
+            LIMIT @p6 OFFSET @p7
+            """, ct,
             [.. args, pageSize, (page - 1) * pageSize]);
         return new { items = rows.Select(row => OrderView(row, company)), total = count, page, pageSize, staff = !company.HasValue };
     }
