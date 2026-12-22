@@ -3,6 +3,7 @@ const { formatYardPosition, normalizeYardPosition } = require('../../utils/yard-
 
 const { Op } = require('sequelize');
 const { assertDriverHandedOver, getDriverHandoverStatus } = require('./gate-out-handover-guard');
+const { assertReeferUnplugged } = require('./reefer-power-guard');
 const { sequelize } = require('../../config/database');
 const evidenceStorage = require('../../utils/evidenceStorage');
 const { validate: isUuid } = require('uuid');
@@ -586,6 +587,8 @@ async function createLiftOrder(id, { rtgCrane, rtgOperator }, userId) {
   }
 
   await assertDriverHandedOver(request.container_id);
+  // Container lạnh phải rút điện trước khi cẩu đến nâng
+  await assertReeferUnplugged(request.container_id);
 
   if (rtgCrane) request.rtg_crane = rtgCrane;
   if (rtgOperator) request.rtg_operator = rtgOperator;
@@ -618,6 +621,7 @@ async function updateFlowStep(id, { step, note }, userId) {
     throw err;
   }
   if (targetStep > 0) await assertDriverHandedOver(request.container_id);
+  if (targetStep > 0) await assertReeferUnplugged(request.container_id);
 
   request.flow_step = targetStep;
   if (targetStep >= 1 && request.status === 'PENDING') {
@@ -647,6 +651,7 @@ async function confirmLoadedOnTruck(id, verifyData = {}, userId) {
     err.statusCode = 404;
     throw err;
   }
+  await assertReeferUnplugged(request.container_id);
 
   // 1. Kiểm tra Acceptance Criteria: Container ID & Seal verification
   const {

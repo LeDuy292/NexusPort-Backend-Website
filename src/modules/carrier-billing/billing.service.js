@@ -26,7 +26,8 @@ async function overview(cid, page = 1) {
       LEFT JOIN vehicle_dwell_reviews r ON r.gate_in_id=d.gate_in_id AND r.revision=d.revision
       WHERE b.carrier_id=:cid AND d.calculated_fee_vnd>0 ORDER BY d.exited_at DESC,d.gate_in_id LIMIT 21 OFFSET :offset`, rep),
     read(`SELECT id,code,container_no AS plate,amount,status,created_at AS "exitedAt",reason,
-      CASE WHEN source_key LIKE 'DAMAGE:%' OR code LIKE 'HH-%' THEN 'damage' ELSE 'shifting' END AS "chargeKind"
+      CASE WHEN source_key LIKE 'REEFER:%' OR code LIKE 'DN-%' THEN 'power'
+           WHEN source_key LIKE 'DAMAGE:%' OR code LIKE 'HH-%' THEN 'damage' ELSE 'shifting' END AS "chargeKind"
       FROM yard_shifting_charges
       WHERE carrier_id=:cid ORDER BY created_at DESC,id LIMIT 21 OFFSET :offset`,rep),
     read(`SELECT COALESCE(sum(COALESCE(d.adjusted_fee_vnd,d.calculated_fee_vnd)) FILTER(WHERE d.revision>0 AND COALESCE(d.adjusted_fee_vnd,d.calculated_fee_vnd)>0 AND p.status IS DISTINCT FROM 'PAID'),0) AS "dwellUnpaid"

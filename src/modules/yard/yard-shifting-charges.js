@@ -41,6 +41,22 @@ const damageFeeFor = (severity) =>
 const isDamageCharge = (row) =>
   String(row?.source_key || '').startsWith('DAMAGE:') || String(row?.code || '').startsWith('HH-');
 
+/**
+ * Phí điện container lạnh: chỉ tính số giờ cắm điện nằm SAU hạn lưu bãi miễn phí.
+ * Hạn miễn phí = free_time_until của e-DO (nếu có), nếu không thì ngày container vào bãi + FREE_STORAGE_DAYS (biểu phí Tiên Sa: 5 ngày).
+ * Đơn giá theo ngày (cấu hình bằng biến môi trường), tính theo giờ, làm tròn lên từng giờ.
+ */
+const FREE_STORAGE_DAYS = Number(process.env.FREE_STORAGE_DAYS || 5);
+const REEFER_POWER_FEE_PER_DAY_20 = Number(process.env.REEFER_POWER_FEE_PER_DAY_20 || 250000);
+const REEFER_POWER_FEE_PER_DAY_40 = Number(process.env.REEFER_POWER_FEE_PER_DAY_40 || 400000);
+const isPowerCharge = (row) =>
+  String(row?.source_key || '').startsWith('REEFER:') || String(row?.code || '').startsWith('DN-');
+const chargeKindOf = (row) => (isPowerCharge(row) ? 'power' : isDamageCharge(row) ? 'damage' : 'shifting');
+const powerFeeFor = (typeText, hours) => {
+  const perDay = feeFor(typeText) === FEE_20 ? REEFER_POWER_FEE_PER_DAY_20 : REEFER_POWER_FEE_PER_DAY_40;
+  return Math.ceil((perDay / 24) * hours / 1000) * 1000;
+};
+
 let tableReady = null;
 function ensureTable() {
   if (!tableReady) {
@@ -75,7 +91,7 @@ function ensureTable() {
 
 const fail = (message, statusCode = 422) => Object.assign(new Error(message), { statusCode });
 const view = (r) => ({
-  id: r.id, code: r.code, chargeKind: isDamageCharge(r) ? 'damage' : 'shifting',
+  id: r.id, code: r.code, chargeKind: chargeKindOf(r),
   containerNo: r.container_no, bookingCode: r.booking_code, moves: Number(r.moves), amount: Number(r.amount),
   reason: r.reason, status: r.status, createdAt: r.created_at, paidAt: r.paid_at, paymentRef: r.payment_ref,
   checkoutUrl: r.status === 'UNPAID' ? r.checkout_url : null, qrCode: r.status === 'UNPAID' ? r.qr_code : null, companyName: r.company_name || null,
@@ -110,7 +126,9 @@ async function importBookingsFor(containerNos) {
 async function notifyCarrier(charge, carrierId) {
   if (!carrierId) return;
   try {
-    const isDmg = isDamageCharge(charge);
+    const kind = chargeKindOf(charge);
+    const isDmg = kind === 'damage';
+    const isPower = kind === 'power';
     const [carrier] = await sequelize.query('SELECT id, tax_code FROM carriers WHERE id = :id LIMIT 1', { replacements: { id: carrierId }, type: QueryTypes.SELECT });
     // Phí được báo vào ĐƠN DỊCH VỤ chứa container này (tab Thanh toán) và trang Hóa đơn công ty vận tải
     const [order] = await sequelize.query(
@@ -119,13 +137,17 @@ async function notifyCarrier(charge, carrierId) {
           AND d.content->'lines' @> jsonb_build_array(jsonb_build_object('declaration', jsonb_build_object('containerNumber', CAST(:no AS text))))
         ORDER BY d.created_at DESC LIMIT 1`,
       { replacements: { carrier: carrierId, no: charge.container_no }, type: QueryTypes.SELECT }).catch(() => []);
-    const actionUrl = isDmg
+    const actionUrl = (isDmg || isPower)
       ? '/carrier-billing?tab=extra'
       : (order?.id ? `/services?orderId=${order.id}&tab=payments` : '/services');
-    const title = isDmg
+    const title = isPower
+      ? `Phí điện container lạnh ${charge.container_no}: ${Number(charge.amount).toLocaleString('vi-VN')} đ`
+      : isDmg
       ? `Phí hư hỏng container ${charge.container_no}: ${Number(charge.amount).toLocaleString('vi-VN')} đ`
       : `Phí đảo container ${charge.container_no}: ${Number(charge.amount).toLocaleString('vi-VN')} đ`;
-    const message = isDmg
+    const message = isPower
+      ? `Container lạnh ${charge.container_no} (booking ${charge.booking_code || '—'}) được cấp điện quá hạn lưu bãi miễn phí: ${charge.reason || ''}. Vui lòng thanh toán phí điện tại mục Hóa đơn / Phí phát sinh; container chỉ được xuất cổng sau khi thanh toán đủ.`
+      : isDmg
       ? `Container ${charge.container_no} (booking ${charge.booking_code || '—'}) có báo cáo hư hỏng: ${charge.reason || 'Hư hỏng vỏ container'}. Vui lòng thanh toán phí hư hỏng tại mục Hóa đơn / Phí phát sinh; container chỉ được xuất cổng sau khi thanh toán đủ.`
       : `Bãi đã đảo container ${charge.container_no} (booking ${charge.booking_code || '—'}). Phí được báo trong đơn dịch vụ của bạn (tab Thanh toán); container chỉ được ra cổng sau khi thanh toán đủ.`;
     await sequelize.query(
@@ -137,14 +159,14 @@ async function notifyCarrier(charge, carrierId) {
       {
         replacements: {
           company: carrierId, tax: carrier?.tax_code || null,
-          role: isDmg ? 'consignee' : 'shipper',
-          direction: isDmg ? 'import' : 'export',
-          eventType: isDmg ? 'YardDamageFee' : 'YardShiftingFee',
-          actionLabel: isDmg ? 'Thanh toán phí hư hỏng' : 'Xem đơn dịch vụ',
-          docType: isDmg ? 'yard_damage_charge' : 'yard_shifting_charge',
+          role: isPower ? (charge.direction === 'export' ? 'shipper' : 'consignee') : isDmg ? 'consignee' : 'shipper',
+          direction: isPower ? (charge.direction || 'import') : isDmg ? 'import' : 'export',
+          eventType: isPower ? 'YardReeferPowerFee' : isDmg ? 'YardDamageFee' : 'YardShiftingFee',
+          actionLabel: isPower ? 'Thanh toán phí điện' : isDmg ? 'Thanh toán phí hư hỏng' : 'Xem đơn dịch vụ',
+          docType: isPower ? 'yard_reefer_power_charge' : isDmg ? 'yard_damage_charge' : 'yard_shifting_charge',
           title, message,
-          data: JSON.stringify({ chargeId: charge.id, code: charge.code, amount: Number(charge.amount), chargeKind: isDmg ? 'damage' : 'shifting' }),
-          docId: charge.id, dedup: `${isDmg ? 'dmg' : 'shift'}:${charge.id}`, actionUrl,
+          data: JSON.stringify({ chargeId: charge.id, code: charge.code, amount: Number(charge.amount), chargeKind: kind }),
+          docId: charge.id, dedup: `${isPower ? 'power' : isDmg ? 'dmg' : 'shift'}:${charge.id}`, actionUrl,
         },
       },
     );
@@ -153,7 +175,7 @@ async function notifyCarrier(charge, carrierId) {
   }
 }
 
-async function insertCharge({ sourceKey, containerNo, booking, moves, amount, reason, prefix = 'PD' }) {
+async function insertCharge({ sourceKey, containerNo, booking, moves, amount, reason, prefix = 'PD', direction = null }) {
   const code = `${prefix}-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
   const [row] = await sequelize.query(
     `INSERT INTO yard_shifting_charges (code, source_key, container_no, booking_id, booking_code, carrier_id, moves, amount, reason)
@@ -161,7 +183,7 @@ async function insertCharge({ sourceKey, containerNo, booking, moves, amount, re
      ON CONFLICT (source_key) DO NOTHING RETURNING *`,
     { replacements: { code, src: sourceKey, no: containerNo, bid: booking.bookingId, bcode: booking.bookingCode, cid: booking.carrierId, moves, amount, reason }, type: QueryTypes.SELECT },
   );
-  if (row) await notifyCarrier(row, booking.carrierId);
+  if (row) await notifyCarrier({ ...row, direction }, booking.carrierId);
   return row || null;
 }
 
@@ -255,10 +277,59 @@ async function syncCharges() {
       const charge = await createDamageChargeForIncident(r);
       if (charge) created += 1;
     }
+    created += await syncPowerCharges().catch((err) => { console.warn('[ShiftingCharge] Quét phí điện lỗi:', err.message); return 0; });
     return { created };
   } finally {
     running = false;
   }
+}
+
+/**
+ * Tạo phí điện cho các phiên cấp điện đã kết thúc (đã rút điện) có giờ cắm điện sau hạn lưu bãi miễn phí.
+ * Mỗi phiên tạo tối đa một khoản phí (source_key = REEFER:<sessionId>).
+ */
+async function syncPowerCharges(containerNo = null) {
+  await ensureTable();
+  const sessions = await sequelize.query(
+    `SELECT s.id, s.started_at, s.ended_at, s.booking_id, UPPER(c.container_no) AS no,
+            COALESCE(ct.code, '40') AS type,
+            COALESCE(
+              (SELECT e.free_time_until FROM edo_records e WHERE UPPER(e.container_no) = UPPER(c.container_no)
+                  AND e.free_time_until IS NOT NULL ORDER BY e.created_at DESC LIMIT 1),
+              (SELECT v.started_at FROM container_visits v WHERE v.container_id = c.id AND v.started_at <= s.started_at
+                  AND v.visit_status <> 'canceled' ORDER BY v.started_at DESC LIMIT 1) + make_interval(days => :freeDays),
+              s.started_at + make_interval(days => :freeDays)
+            ) AS free_until
+       FROM reefer_power_sessions s
+       JOIN containers c ON c.id = s.container_id
+       LEFT JOIN container_types ct ON ct.id = c.container_type_id
+      WHERE s.session_status IN ('COMPLETED', 'TRANSFERRED') AND s.started_at IS NOT NULL AND s.ended_at IS NOT NULL
+        AND (CAST(:no AS text) IS NULL OR UPPER(c.container_no) = CAST(:no AS text))
+        AND NOT EXISTS (SELECT 1 FROM yard_shifting_charges ch WHERE ch.source_key = 'REEFER:' || s.id::text)`,
+    { replacements: { freeDays: FREE_STORAGE_DAYS, no: containerNo ? String(containerNo).trim().toUpperCase() : null }, type: QueryTypes.SELECT },
+  );
+  if (!sessions.length) return 0;
+  const nos = [...new Set(sessions.map((s) => s.no))];
+  const [importMap, exportMap] = await Promise.all([importBookingsFor(nos), exportBookingsFor(nos)]);
+  let created = 0;
+  for (const s of sessions) {
+    const from = Math.max(new Date(s.started_at).getTime(), new Date(s.free_until).getTime());
+    const to = new Date(s.ended_at).getTime();
+    if (!(to > from)) continue; // toàn bộ thời gian cắm điện nằm trong hạn miễn phí
+    const hours = Math.ceil((to - from) / 3600000);
+    const imp = importMap.get(s.no); const exp = exportMap.get(s.no);
+    const booking = [imp, exp].find((b) => b && s.booking_id && String(b.bookingId) === String(s.booking_id)) || imp || exp;
+    if (!booking) continue; // chưa xác định được công ty phải trả
+    const amount = powerFeeFor(s.type, hours);
+    const freeUntil = new Date(s.free_until).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+    const row = await insertCharge({
+      sourceKey: `REEFER:${s.id}`, containerNo: s.no, booking, moves: hours, amount, prefix: 'DN',
+      reason: `Cấp điện ${hours} giờ sau hạn lưu bãi miễn phí (hết hạn ${freeUntil})`,
+      direction: booking === exp ? 'export' : 'import',
+    });
+    if (row) created += 1;
+  }
+  return created;
 }
 
 // ── Thanh toán PayOS ───────────────────────────────────────────────────────────
@@ -365,13 +436,14 @@ async function createPayment(user, id, returnUrls = {}) {
   const c = { ...payosConfig(), ...returnUrls };
   const orderCode = Number(`${Date.now()}`.slice(-9)) * 10 + Math.floor(Math.random() * 10);
   const amount = transferAmount(row.amount);
-  const isDmg = isDamageCharge(row);
-  const description = `${isDmg ? 'PHI HU HONG' : 'PHI DAO'} ${String(row.container_no).slice(-7)}`.slice(0, 25);
+  const kind = chargeKindOf(row);
+  const description = `${kind === 'power' ? 'PHI DIEN' : kind === 'damage' ? 'PHI HU HONG' : 'PHI DAO'} ${String(row.container_no).slice(-7)}`.slice(0, 25);
+  const itemName = kind === 'power' ? 'Phí điện container lạnh' : kind === 'damage' ? 'Phí hư hỏng container' : 'Phí đảo container';
   const signature = crypto.createHmac('sha256', c.checksum)
     .update(`amount=${amount}&cancelUrl=${c.cancelUrl}&description=${description}&orderCode=${orderCode}&returnUrl=${c.returnUrl}`).digest('hex');
   const data = await payosCall('POST', '/v2/payment-requests', {
     orderCode, amount, description, returnUrl: c.returnUrl, cancelUrl: c.cancelUrl, signature,
-    items: [{ name: `${isDmg ? 'Phí hư hỏng container' : 'Phí đảo container'} ${row.container_no}`, quantity: 1, price: amount }],
+    items: [{ name: `${itemName} ${row.container_no}`, quantity: 1, price: amount }],
   });
   await sequelize.query(
     `UPDATE yard_shifting_charges SET order_code = :oc, payment_link_id = :pl, checkout_url = :url, qr_code = :qr, gateway_status = :gs WHERE id = :id`,
@@ -393,8 +465,9 @@ async function unpaidForContainer(containerNo) {
     const rows = await sequelize.query(
       `SELECT code, source_key, amount, reason FROM yard_shifting_charges WHERE UPPER(container_no) = :no AND status = 'UNPAID'`,
       { replacements: { no: String(containerNo || '').trim().toUpperCase() }, type: QueryTypes.SELECT });
-    const damageRows = rows.filter(isDamageCharge);
-    const shiftingRows = rows.filter((r) => !isDamageCharge(r));
+    const damageRows = rows.filter((r) => chargeKindOf(r) === 'damage');
+    const powerRows = rows.filter((r) => chargeKindOf(r) === 'power');
+    const shiftingRows = rows.filter((r) => chargeKindOf(r) === 'shifting');
     return {
       count: rows.length,
       amount: rows.reduce((s, r) => s + Number(r.amount), 0),
@@ -406,12 +479,17 @@ async function unpaidForContainer(containerNo) {
       shiftingCount: shiftingRows.length,
       shiftingAmount: shiftingRows.reduce((s, r) => s + Number(r.amount), 0),
       shiftingCodes: shiftingRows.map((r) => r.code),
+      powerCount: powerRows.length,
+      powerAmount: powerRows.reduce((s, r) => s + Number(r.amount), 0),
+      powerCodes: powerRows.map((r) => r.code),
+      powerReasons: powerRows.map((r) => r.reason).filter(Boolean),
     };
   } catch {
     return {
       count: 0, amount: 0, codes: [],
       damageCount: 0, damageAmount: 0, damageCodes: [], damageReasons: [],
       shiftingCount: 0, shiftingAmount: 0, shiftingCodes: [],
+      powerCount: 0, powerAmount: 0, powerCodes: [], powerReasons: [],
     };
   }
 }
@@ -428,5 +506,6 @@ function startScheduler(intervalMs = 20000) {
 module.exports = {
   ensureTable, syncCharges, listCharges, createPayment, syncPayment, unpaidForContainer,
   startScheduler, feeFor, damageFeeFor, isDamageCharge, createDamageChargeForIncident,
+  syncPowerCharges, isPowerCharge, chargeKindOf, powerFeeFor,
   payosConfig, payosReady, payosCall,
 };
