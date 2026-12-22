@@ -104,6 +104,29 @@ Times use local UI time and UTC API values; booking creation remains Pending.
 
 ## Migration and deployment
 
+`20261222_106` through `20261222_109` reconcile the current export plan when
+Dispatcher confirms vessel departure. Per-container exclusion is retired. A
+departure with unloaded cargo requires acknowledgement of the current counts.
+Unreceived occurrences are canceled and cannot re-enter on the old voyage;
+received cargo remains at the port with its physical position and storage stay.
+`terminal_departure_outcomes` records each result and carrier notification link.
+`terminal_departure_fee_obligations` preserves registered fees, including a bill
+published after departure; paid amounts remain credited and ordinary cancellation
+cannot erase/refund the obligation. Earlier canceled/rejected plans are untouched.
+The carrier-scoped `/terminal-departure-outcomes` API exposes these records.
+Deploy the Node, C# payment/order projections and frontend changes together after
+the migrations. These migrations do not reconcile historical departures or seed
+data. SQL integration tests require the local `nexusport_departure_check` DB.
+
+`20261222_105_atomic_import_putdown.sql` adds `confirm_import_putdown` for an
+explicit physical import receipt. The tally service calls it in the same
+transaction as the manifest status and yard task. It validates the vessel's
+recorded arrival, actual slot size/availability and exact source-bound stay;
+failure rolls back the confirmation. Booking and allocation never call it.
+Pickup can be booked in advance, but admission still requires physical yard
+inventory, including when reusing an existing gate entry permit. The focused
+integration suite requires a dedicated local `nexusport_putdown_check` database.
+
 Migrations 20261222_099, 20261222_100 and 20261222_101 support an explicit,
 audited demo-yard reset. `yard_demo_container_policy` separates retired equipment
 from E04/F01 density-only stock. These identities remain available in history but

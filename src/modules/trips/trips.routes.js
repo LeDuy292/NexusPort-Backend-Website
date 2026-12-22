@@ -331,4 +331,9 @@ router.get(
   ctrl.getAnyTripById
 );
 
+router.post('/driver/trips/:id/incidents', authenticate, authorize('Driver', 'Administrator'), async (req,res,next)=>{
+  try {const report=await require('./trip-insights').reportDriverTripIncident(req.user,req.params.id,req.body||{});res.status(201).json({success:true,data:report});}
+  catch(error){if(error.statusCode)return res.status(error.statusCode).json({success:false,message:error.message});next(error);}
+});
+
 module.exports = router;

@@ -87,6 +87,15 @@ test('an existing entry permit does not bypass a pickup whose physical readiness
   expect(yard.assignDestination).not.toHaveBeenCalled();
 });
 
+test('an on-time prebooked pickup cannot receive a permit before physical putdown',async()=>{
+  bookingAtGate(booking);
+  requirePickupReady.mockRejectedValueOnce(Object.assign(new Error('Container chưa có trong bãi ở lượt lấy hàng này.'),{statusCode:409}));
+  await expect(authorizeEntry('officer',scan)).rejects.toThrow('chưa có trong bãi');
+  expect(requirePickupReady).toHaveBeenCalledWith(booking.id,transaction);
+  expect(yard.assignDestination).not.toHaveBeenCalled();
+  expect(yard.requireSpace).not.toHaveBeenCalled();
+});
+
 test('hardware proof requires an unused manual command or a PASS record with an active entry order', async () => {
   sequelize.query.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'command' }]);
   await expect(claimInboundHardwareOpen('missing')).resolves.toBe(false);
