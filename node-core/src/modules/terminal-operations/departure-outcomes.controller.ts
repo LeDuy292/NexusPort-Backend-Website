@@ -41,12 +41,16 @@ export function createDepartureOutcomesRouter(execute = query) {
       CASE WHEN o.outcome='RETAINED_AT_PORT' THEN export_rollover_in_yard(o.container_id,o.visit_ids) ELSE false END AS "inYard",
       (SELECT jsonb_build_object('id',r.id,'decision',r.decision,'status',r.status,'payer',r.payer,'payerCauses',r.payer_causes,
           'note',r.note,'requestedAt',r.requested_at,'decidedAt',r.decided_at,'decisionNote',r.decision_note,
+          'requestedBy',(SELECT jsonb_build_object('name',COALESCE(NULLIF(u.full_name,''),u.username),'username',u.username,'role',u.role) FROM users u WHERE u.id=r.requested_by),
+          'decidedBy',(SELECT jsonb_build_object('name',COALESCE(NULLIF(u.full_name,''),u.username),'username',u.username,'role',u.role) FROM users u WHERE u.id=r.decided_by),
           'toVoyage',CASE WHEN tv.id IS NOT NULL THEN jsonb_build_object('id',tv.id,'vesselName',tv.vessel_name,'voyageNumber',tv.voyage_number,'etd',tv.etd,'cyCutoff',tv.cy_cutoff) END,
           'newBookingNo',nb.booking_no,'storageDays',r.storage_days,'storageFee',r.storage_fee_vnd,'storageChargeCode',r.storage_charge_code,
           'storageChargeStatus',(SELECT ch.status FROM yard_shifting_charges ch WHERE ch.code=r.storage_charge_code))
         FROM export_rollover_requests r LEFT JOIN export_voyages tv ON tv.id=r.to_voyage_id LEFT JOIN export_bookings nb ON nb.id=r.new_export_booking_id
         WHERE r.outcome_id=o.id ORDER BY r.requested_at DESC LIMIT 1) AS rollover,
-      (SELECT COALESCE(jsonb_agg(jsonb_build_object('decision',r.decision,'status',r.status,'requestedAt',r.requested_at,'decidedAt',r.decided_at,'decisionNote',r.decision_note) ORDER BY r.requested_at DESC),'[]'::jsonb)
+      (SELECT COALESCE(jsonb_agg(jsonb_build_object('decision',r.decision,'status',r.status,'requestedAt',r.requested_at,'decidedAt',r.decided_at,'decisionNote',r.decision_note,
+          'requestedBy',(SELECT COALESCE(NULLIF(u.full_name,''),u.username) FROM users u WHERE u.id=r.requested_by),
+          'decidedBy',(SELECT COALESCE(NULLIF(u.full_name,''),u.username) FROM users u WHERE u.id=r.decided_by)) ORDER BY r.requested_at DESC),'[]'::jsonb)
         FROM export_rollover_requests r WHERE r.outcome_id=o.id) AS "rolloverHistory",
       (SELECT concat_ws('.',bl.code,lpad(s.bay::text,2,'0'),lpad(s.row_no::text,2,'0'),s.tier)
         FROM container_positions p JOIN yard_slots s ON s.id=p.slot_id JOIN yard_blocks bl ON bl.id=s.block_id
