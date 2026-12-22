@@ -306,6 +306,21 @@ async function getGateOutRequests({ direction = 'inbound', status, search, urgen
     return contInBlocks.has(contNo);
   });
 
+  // Chiều làm hàng của từng lượt xe: pickup = nâng cont từ bãi lên xe (chiều nhập), dropoff = hạ cont từ xe vào bãi (chiều xuất)
+  let typeByBooking = new Map();
+  try {
+    const codes = [...new Set(validRows.map(r => String(r.booking_code || '').toUpperCase()).filter(Boolean))];
+    if (codes.length) {
+      const [typeRows] = await sequelize.query(
+        `SELECT DISTINCT ON (UPPER(booking_code)) UPPER(booking_code) AS code, booking_type::text AS type
+           FROM bookings WHERE UPPER(booking_code) IN (:codes) ORDER BY UPPER(booking_code), created_at DESC`,
+        { replacements: { codes } });
+      typeByBooking = new Map(typeRows.map(t => [t.code, t.type]));
+    }
+  } catch (err) {
+    console.warn('[getGateOutRequests] Không tra được chiều làm hàng:', err.message);
+  }
+
   // Số phiếu e-EIR thật (nếu đã cấp) để sổ cái hiển thị đúng
   let eirByContainer = new Map();
   try {
@@ -332,6 +347,8 @@ async function getGateOutRequests({ direction = 'inbound', status, search, urgen
   return {
     requests: validRows.map(r => {
       const item = formatGateOutRequest(r, slotMap, liveSlotByContainer);
+      item.bookingType = typeByBooking.get(String(r.booking_code || '').toUpperCase()) || 'pickup';
+      item.isDropoff = item.bookingType === 'dropoff';
       const eir = eirByContainer.get(String(r.container_id || '').toUpperCase());
       if (eir) {
         item.eirReferenceNo = item.eirReferenceNo || eir.reference_no;
@@ -352,6 +369,32 @@ async function getGateOutRequests({ direction = 'inbound', status, search, urgen
 /**
  * Lấy danh sách container chuẩn bị xuất tàu (5B - Chiều Xuất) từ PostgreSQL thực tế.
  */
+/**
+ * 5 điều kiện để chốt container chiều xuất "sẵn sàng xếp tàu":
+ * 1. đã hạ vào bãi (có vị trí hiện tại), 2. không còn container đè lên, 3. có VGM,
+ * 4. đã thông quan, 5. không bị giữ / loại khỏi chuyến.
+ */
+function exportReadiness(r) {
+  const pos = r.db_position || null;
+  const blocking = pos ? Number(pos.blocking) || 0 : 0;
+  const checks = {
+    inYard: Boolean(pos),
+    notBlocked: Boolean(pos) && blocking === 0,
+    vgm: Number(r.vgm_kg) > 0,
+    customs: Boolean(r.customs_cleared),
+    noHold: !r.exclusion_reason,
+  };
+  const labels = {
+    inYard: 'Chưa hạ container vào bãi',
+    notBlocked: `Còn ${blocking} container đè lên, cần đảo trước`,
+    vgm: 'Chưa có khối lượng VGM',
+    customs: 'Chưa thông quan',
+    noHold: 'Đang bị giữ / loại khỏi chuyến',
+  };
+  const missing = Object.keys(checks).filter((k) => !checks[k] && !(k === 'notBlocked' && !checks.inYard)).map((k) => labels[k]);
+  return { ...checks, blocking, missing, ready: missing.length === 0 };
+}
+
 async function getOutboundPreparationRequests({ status, search, vessel, page = 1, limit = 50 } = {}) {
   let query = `
     SELECT 
@@ -366,6 +409,16 @@ async function getOutboundPreparationRequests({ status, search, vessel, page = 1
       ebc.status,
       ebc.exclusion_reason,
       ebc.gate_in_at,
+      ebc.loaded_at,
+      ebc.active,
+      -- Vị trí thật trong bãi (container_positions) và số cont đang đè lên
+      (SELECT jsonb_build_object('block', yb.code, 'bay', ys.bay, 'row', ys.row_no, 'tier', ys.tier,
+           'blocking', (SELECT count(*) FROM container_positions p2 JOIN yard_slots s2 ON s2.id = p2.slot_id
+                         WHERE p2.is_current AND p2.container_id <> c.id AND s2.block_id = ys.block_id
+                           AND s2.bay = ys.bay AND s2.row_no = ys.row_no AND s2.tier > ys.tier))
+         FROM containers c JOIN container_positions p ON p.container_id = c.id AND p.is_current
+         JOIN yard_slots ys ON ys.id = p.slot_id JOIN yard_blocks yb ON yb.id = ys.block_id
+        WHERE upper(c.container_no) = upper(ebc.container_no) LIMIT 1) AS db_position,
       eb.booking_no,
       eb.port_of_discharge,
       ev.vessel_name,
@@ -417,12 +470,16 @@ async function getOutboundPreparationRequests({ status, search, vessel, page = 1
     const liveSlot = liveSlotByContainer.get(contKey) || null;
     const isReady = r.status === 'READY_FOR_LOADING' || r.status === 'LOADED';
     const isInProgress = r.status === 'IN_PROGRESS';
+    const readiness = exportReadiness(r);
 
     const realBlock = liveSlot ? liveSlot.block : '—';
     const realBay = liveSlot ? String(liveSlot.bay).padStart(2, '0') : null;
     const realRow = liveSlot ? String(liveSlot.row).padStart(2, '0') : null;
     const realTier = liveSlot ? Number(liveSlot.tier) : null;
-    const slotStr = liveSlot ? formatYardPosition(realBlock, realBay, realRow, realTier) : 'Chưa xếp vị trí';
+    const dbPos = r.db_position || null;
+    const slotStr = liveSlot
+      ? formatYardPosition(realBlock, realBay, realRow, realTier)
+      : dbPos ? formatYardPosition(dbPos.block, String(dbPos.bay).padStart(2, '0'), String(dbPos.row).padStart(2, '0'), Number(dbPos.tier)) : 'Chưa xếp vị trí';
 
     let blockingCount = 0;
     let outboundStack = [];
@@ -460,6 +517,7 @@ async function getOutboundPreparationRequests({ status, search, vessel, page = 1
         }
       ];
     }
+    if (!(isReady || isInProgress)) blockingCount = Math.max(blockingCount, readiness.blocking);
     const leadTime = blockingCount > 0 ? 180 : 60;
 
     const item = {
@@ -480,18 +538,24 @@ async function getOutboundPreparationRequests({ status, search, vessel, page = 1
       bay: realBay,
       row: realRow,
       tier: realTier ? String(realTier) : null,
-      stackLevel: !realTier ? 'Chưa hạ bãi' : (realTier === 1 ? 'Tầng 1 (Đáy stack)' : `Tầng ${realTier}`),
+      stackLevel: (() => { const t = realTier || (dbPos ? Number(dbPos.tier) : null); return !t ? 'Chưa hạ bãi' : (t === 1 ? 'Tầng 1 (Đáy stack)' : `Tầng ${t}`); })(),
       stackContainers: outboundStack,
       blockingContainers: blockingCount,
       plannedLeadTimeMinutes: leadTime,
-      status: isReady ? 'SẴN SÀNG XẾP TÀU' : isInProgress ? 'ĐANG ĐẢO CHUYỂN' : (!liveSlot ? 'CHỜ HẠ VÀO BÃI' : 'CHỜ DỌN ĐƯỜNG'),
+      status: isReady ? 'SẴN SÀNG XẾP TÀU' : isInProgress ? 'ĐANG ĐẢO CHUYỂN' : (!readiness.inYard ? 'CHỜ HẠ VÀO BÃI' : 'CHỜ DỌN ĐƯỜNG'),
       statusCode: isReady ? 'READY_FOR_LOADING' : isInProgress ? 'IN_PROGRESS' : 'PENDING_UNSTACK',
       vgmVerified: Boolean(r.vgm_kg && Number(r.vgm_kg) > 0),
       vgmWeight: r.vgm_kg ? `${Number(r.vgm_kg).toLocaleString('en-US')} KG` : 'Chưa cân VGM',
       customsCleared: Boolean(r.customs_cleared),
       customsDeclarationNo: r.customs_document_url || '104829103940/TKX',
       holdFlag: Boolean(r.exclusion_reason),
-      inYard: Boolean(liveSlot || r.gate_in_at),
+      inYard: readiness.inYard,
+      loaded: ['LOADED', 'Loaded'].includes(r.status) || Boolean(r.loaded_at),
+      loadedAt: r.loaded_at || null,
+      excluded: Boolean(r.exclusion_reason) || r.active === false,
+      exclusionReason: r.exclusion_reason || null,
+      // 5 điều kiện chốt sẵn sàng xếp tàu, tính từ dữ liệu thật (giao diện chỉ cho chốt khi missing rỗng)
+      readiness,
       reefer: isReefer,
       reeferTempSet: '-18.0°C',
       reeferTempActual: '-17.9°C',
@@ -566,6 +630,15 @@ async function getGateOutRequestById(id) {
     console.warn('[getGateOutRequestById] Failed to build slotMap:', err.message);
   }
   const formatted = formatGateOutRequest(request, slotMap);
+  try {
+    const [bk] = await sequelize.query(
+      `SELECT booking_type::text AS type FROM bookings WHERE UPPER(booking_code) = UPPER(:code) ORDER BY created_at DESC LIMIT 1`,
+      { replacements: { code: request.booking_code || '' }, type: sequelize.QueryTypes.SELECT });
+    formatted.bookingType = bk?.type || 'pickup';
+    formatted.isDropoff = formatted.bookingType === 'dropoff';
+  } catch (err) {
+    console.warn('[getGateOutRequestById] Failed to read booking direction:', err.message);
+  }
   // Cho giao diện biết tài xế đã đến điểm giao nhận chưa để khóa nút điều khiển thiết bị khi chưa đến
   try {
     formatted.driverHandover = await getDriverHandoverStatus(request.container_id);
@@ -1623,6 +1696,35 @@ async function confirmReadyForDelivery(id, { verifiedContainerId = true, verifie
  * Chốt Sẵn Sàng Xếp Tàu (Chiều Xuất 5B) khi đủ 5 điều kiện tiên quyết.
  */
 async function confirmReadyForLoading(id, { loadingSequence, quayCrane } = {}, userId) {
+  const [row] = await sequelize.query(
+    `SELECT ebc.id, ebc.container_no, ebc.status, ebc.vgm_kg, ebc.customs_cleared, ebc.exclusion_reason,
+            (SELECT jsonb_build_object('block', yb.code, 'bay', ys.bay, 'row', ys.row_no, 'tier', ys.tier,
+           'blocking', (SELECT count(*) FROM container_positions p2 JOIN yard_slots s2 ON s2.id = p2.slot_id
+                         WHERE p2.is_current AND p2.container_id <> c.id AND s2.block_id = ys.block_id
+                           AND s2.bay = ys.bay AND s2.row_no = ys.row_no AND s2.tier > ys.tier))
+         FROM containers c JOIN container_positions p ON p.container_id = c.id AND p.is_current
+         JOIN yard_slots ys ON ys.id = p.slot_id JOIN yard_blocks yb ON yb.id = ys.block_id
+        WHERE upper(c.container_no) = upper(ebc.container_no) LIMIT 1) AS db_position
+       FROM export_booking_containers ebc WHERE ebc.id = :id`,
+    { replacements: { id }, type: sequelize.QueryTypes.SELECT }
+  );
+  if (!row) {
+    const err = new Error('Không tìm thấy container chiều xuất.');
+    err.statusCode = 404;
+    throw err;
+  }
+  if (['LOADED', 'Loaded'].includes(row.status)) {
+    const err = new Error(`Container ${row.container_no} đã xếp lên tàu.`);
+    err.statusCode = 409;
+    throw err;
+  }
+  const readiness = exportReadiness(row);
+  if (!readiness.ready) {
+    const err = new Error(`Container ${row.container_no} chưa đủ điều kiện sẵn sàng xếp tàu: ${readiness.missing.join('; ')}.`);
+    err.statusCode = 409;
+    err.code = 'EXPORT_NOT_READY_FOR_LOADING';
+    throw err;
+  }
   await sequelize.query(
     `UPDATE export_booking_containers SET status = 'READY_FOR_LOADING' WHERE id = :id`,
     { replacements: { id } }
