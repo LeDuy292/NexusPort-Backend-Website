@@ -32,34 +32,43 @@ export function createManifestRouter(repository = new ManifestRepository()): Rou
         }
       }
 
-      // Cho phép các endpoint /port/* truy cập tự do để đồng bộ real-time giữa các máy
-      if (req.path.startsWith('/port/')) {
-        return next();
-      }
-
       if (!req.manifestOwner) throw new UnauthorizedError('Vui lòng đăng nhập.');
       next();
     } catch (error) { next(error); }
   });
 
-  // ── Port Synchronization Routes (Cho phép Dispatcher, Admin, Shipping Line, Transport truy cập chung) ──
+  const requirePortDispatcher = (req: ManifestRequest) => {
+    if (req.userRole !== 'Dispatcher' && req.userRole !== 'Administrator') {
+      throw new ForbiddenError('Chỉ Điều độ viên (Dispatcher) hoặc Quản trị viên mới có quyền phê duyệt bản khai tàu.');
+    }
+  };
+
+  // ── Port Synchronization Routes (Yêu cầu đăng nhập JWT; phê duyệt chỉ dành cho Dispatcher/Admin) ──
   router.get('/port/synced', async (_req: ManifestRequest, res, next) => {
     try { sendSuccess(res, await repository.listSyncedForPort()); } catch (e) { next(e); }
   });
   router.post('/port/approve/:id', async (req: ManifestRequest, res, next) => {
     try {
+      requirePortDispatcher(req);
       const id = String(req.params.id || '').trim();
       sendSuccess(res, await repository.approvePort(id));
     } catch (e) { next(e); }
   });
   router.post('/port/reset-pending/:id', async (req: ManifestRequest, res, next) => {
     try {
+      requirePortDispatcher(req);
       const id = String(req.params.id || '').trim();
       sendSuccess(res, await repository.resetPortPending(id));
     } catch (e) { next(e); }
   });
-  router.post('/port/reset-all', async (_req: ManifestRequest, res, next) => {
+  router.post('/port/reset-all', async (req: ManifestRequest, res, next) => {
     try {
+      if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PORT_RESET !== 'true') {
+        throw new ForbiddenError('Chức năng xóa dữ liệu hàng loạt bị vô hiệu hóa trên môi trường production.');
+      }
+      if (req.userRole !== 'Administrator') {
+        throw new ForbiddenError('Chỉ Quản trị viên mới có quyền đặt lại dữ liệu bản khai.');
+      }
       sendSuccess(res, await repository.resetAll());
     } catch (e) { next(e); }
   });

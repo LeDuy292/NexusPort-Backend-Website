@@ -92,18 +92,20 @@ if (nodeEnv !== 'test') {
   app.use(morgan('dev'));
 }
 
-// ─── Swagger API Docs ────────────────────────────────────────────────────────
-app.get('/api-docs/openapi.json', (_req, res) => res.json(swaggerSpec));
-app.use(
-  '/api-docs',
-  swaggerUi.serve,
-  swaggerUi.setup(swaggerSpec, {
-    customSiteTitle: 'NexusPort API Docs',
-    swaggerOptions: {
-      persistAuthorization: true,
-    },
-  })
-);
+// ─── Swagger API Docs (Tắt trên production trừ khi bật ENABLE_SWAGGER=true) ──
+if (nodeEnv !== 'production' || String(process.env.ENABLE_SWAGGER || '').toLowerCase() === 'true') {
+  app.get('/api-docs/openapi.json', (_req, res) => res.json(swaggerSpec));
+  app.use(
+    '/api-docs',
+    swaggerUi.serve,
+    swaggerUi.setup(swaggerSpec, {
+      customSiteTitle: 'NexusPort API Docs',
+      swaggerOptions: {
+        persistAuthorization: true,
+      },
+    })
+  );
+}
 
 // ─── API Routes ──────────────────────────────────────────────────────────────
 for (const route of mountedRouters) app.use(route.prefix, route.router);

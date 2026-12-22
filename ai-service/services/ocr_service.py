@@ -59,9 +59,8 @@ class OCRService:
 
     def extract_plate_from_lines(self, lines: List[str]) -> Tuple[str, float]:
         """
-        Trích xuất biển số xe Việt Nam từ danh sách các dòng chữ nhận diện được.
-        Hỗ trợ:
-        - Biển xe máy 2 hàng: '29-Y3', '036.58' -> '29Y3-036.58'
+        Trích xuất biển số xe ô tô / xe đầu kéo / rơ-moóc Việt Nam từ danh sách dòng chữ nhận diện được.
+        Chỉ chấp nhận biển số ô tô (không nhận biển số xe máy):
         - Biển ô tô 5 số: '51C-123.45', '51C', '123.45' -> '51C-123.45'
         - Biển ô tô 4 số: '29A-1234' -> '29A-1234'
         """
@@ -74,29 +73,25 @@ class OCRService:
             if cleaned_line:
                 candidates.append(cleaned_line)
 
-        # Ghép 2 dòng liên tiếp (dành cho biển 2 hàng)
+        # Ghép 2 dòng liên tiếp (dành cho biển vuông 2 hàng của xe đầu kéo / ô tô)
         for i in range(len(lines) - 1):
             candidates.append(f"{lines[i].strip()} {lines[i+1].strip()}")
 
         # Ghép toàn bộ chuỗi
         candidates.append(" ".join(lines))
 
-        # Regex patterns biển số VN
-        # 1. Xe máy 2 hàng (2 số tỉnh + 1 chữ cái + 1 số seri + 5 số thứ tự): 29-Y3 036.58 -> 29Y3-036.58
-        p_motorcycle = re.compile(r"([0-9]{2})[\s\-._]*([A-Z][0-9])[\s\-._]*([0-9]{3})[\s\-._]*([0-9]{2})")
-        # 2. Ô tô 5 số (2 số tỉnh + 1-2 chữ cái + 5 số): 51C-123.45, 59A 123.45, 51AB-123.45
-        p_car5 = re.compile(r"([0-9]{2})[\s\-._]*([A-Z]{1,2})[\s\-._]*([0-9]{3})[\s\-._]*([0-9]{2})")
-        # 3. Ô tô 4 số: 29A-1234
-        p_car4 = re.compile(r"([0-9]{2})[\s\-._]*([A-Z]{1,2})[\s\-._]*([0-9]{4})")
+        # Loại trừ tuyệt đối mẫu biển số xe máy (VD: 29-Y3 036.58, 43D1-123.45, 29-Y3 1234)
+        p_motorcycle_reject = re.compile(r"(?<![A-Z0-9])[0-9]{2}[\s\-._]*[A-Z][0-9][\s\-._]+[0-9]{3,5}(?:[.\s-][0-9]{2})?(?![0-9])")
+        # Regex patterns biển số ô tô / xe tải / xe đầu kéo VN
+        # 1. Ô tô 5 số (2 số tỉnh + 1-2 chữ cái + 5 số): 51C-123.45, 59A 123.45, 51LD-123.45
+        p_car5 = re.compile(r"(?<![A-Z0-9])([0-9]{2})[\s\-._]*([A-Z]{1,2})[\s\-._]*([0-9]{3})[\s\-._]*([0-9]{2})(?![0-9])")
+        # 2. Ô tô 4 số: 29A-1234
+        p_car4 = re.compile(r"(?<![A-Z0-9])([0-9]{2})[\s\-._]*([A-Z]{1,2})[\s\-._]*([0-9]{4})(?![0-9])")
 
-        for text in candidates:
+        valid_candidates = [c for c in candidates if not p_motorcycle_reject.search(c.upper())]
+
+        for text in valid_candidates:
             text_clean = text.upper()
-
-            # Thử xe máy trước (mẫu cụ thể hơn)
-            m = p_motorcycle.search(text_clean)
-            if m:
-                prov, ser, num1, num2 = m.groups()
-                return f"{prov}{ser}-{num1}.{num2}", 0.95
 
             # Thử ô tô 5 số
             m = p_car5.search(text_clean)
@@ -110,10 +105,10 @@ class OCRService:
                 prov, ser, num = m.groups()
                 return f"{prov}{ser}-{num}", 0.90
 
-        # Fallback: loại bỏ ký tự lạ và kiểm tra nếu có chuỗi 7-9 ký tự
-        for text in candidates:
+        # Fallback: loại bỏ ký tự lạ và kiểm tra đúng chuẩn ô tô (2 số + 1-2 chữ cái + 4-5 số)
+        for text in valid_candidates:
             cleaned = re.sub(r"[^A-Z0-9]", "", text.upper())
-            m_gen = re.match(r"^([0-9]{2}[A-Z]{1,2}[0-9]?)([0-9]{4,5})$", cleaned)
+            m_gen = re.match(r"^([0-9]{2}[A-Z]{1,2})([0-9]{4,5})$", cleaned)
             if m_gen:
                 head, tail = m_gen.group(1), m_gen.group(2)
                 if len(tail) == 5:
