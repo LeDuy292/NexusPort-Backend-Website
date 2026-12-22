@@ -648,6 +648,145 @@ class GateOutDeliveryService {
       }
     }
 
+    // 5c. Tự động gửi phiếu e-EIR về cho Công ty vận tải (Thông báo trong hệ thống + Socket.IO + Email)
+    let sentToCarrier = null;
+    try {
+      const [carrierRow] = await sequelize.query(
+        `SELECT ca.id, ca.company_name AS "companyName", ca.tax_code AS "taxCode", ca.email AS "companyEmail",
+                b.booking_type::text AS "bookingType", b.booking_code AS "bookingCode"
+           FROM bookings b
+           JOIN carriers ca ON ca.id = b.carrier_id
+          WHERE (b.booking_code = :bcode AND :bcode IS NOT NULL)
+             OR EXISTS (
+                  SELECT 1 FROM booking_containers bc
+                  JOIN containers c ON c.id = bc.container_id
+                  WHERE bc.booking_id = b.id AND UPPER(c.container_no) = UPPER(:contNo)
+                )
+          ORDER BY (b.booking_code = :bcode) DESC, b.created_at DESC
+          LIMIT 1`,
+        {
+          replacements: { bcode: yardReq.booking_code || null, contNo: yardReq.container_id || '' },
+          type: sequelize.QueryTypes.SELECT,
+        },
+      );
+
+      if (carrierRow?.id) {
+        const direction = carrierRow.bookingType === 'dropoff' ? 'export' : 'import';
+        const recipientRole = direction === 'export' ? 'shipper' : 'consignee';
+        const notifTitle = `Phiếu e-EIR ${referenceNo} — Container ${yardReq.container_id}`;
+        const notifMessage = `Cảng Quốc tế Tiên Sa đã phát hành phiếu giao nhận container điện tử ${referenceNo} cho container ${yardReq.container_id} (Booking ${carrierRow.bookingCode || yardReq.booking_code || '—'}, xe ${finalTruck}, tài xế ${finalDriver}, seal ${finalSeal}). Tình trạng vỏ: ${finalCondition}.`;
+        const actionUrl = `/booking?eir=${encodeURIComponent(referenceNo)}`;
+        const notifData = {
+          eirNo: referenceNo,
+          referenceNo,
+          containerNo: yardReq.container_id,
+          bookingCode: carrierRow.bookingCode || yardReq.booking_code || null,
+          truckPlate: finalTruck,
+          driverName: finalDriver,
+          sealNumber: finalSeal,
+          yardSlot: yardReq.yard_slot,
+          condition: finalCondition,
+          hasDamage: Boolean(hasDamage),
+          issuedAt: now.toISOString(),
+        };
+
+        await sequelize.query(
+          `INSERT INTO cargo_notifications (
+             recipient_company_id, company_tax_code, recipient_role, event_type, direction,
+             priority, title, message, data, action_type, action_label, action_url,
+             document_type, document_id, dedup_key, created_at
+           ) VALUES (
+             :company, :tax, :role, 'EirIssued', :direction,
+             :priority, :title, :message, CAST(:data AS jsonb), 'view_eir', 'Xem phiếu e-EIR', :actionUrl,
+             'EIR', :docId, :dedup, NOW()
+           ) ON CONFLICT DO NOTHING`,
+          {
+            replacements: {
+              company: carrierRow.id,
+              tax: carrierRow.taxCode || null,
+              role: recipientRole,
+              direction,
+              priority: hasDamage ? 'urgent' : 'normal',
+              title: notifTitle,
+              message: notifMessage,
+              data: JSON.stringify(notifData),
+              actionUrl,
+              docId: referenceNo,
+              dedup: `eir-issued:${referenceNo}`,
+            },
+          },
+        );
+
+        const carrierUsers = await sequelize.query(
+          `SELECT u.id, u.email FROM carrier_users cu JOIN users u ON u.id = cu.user_id WHERE cu.carrier_id = :cid AND u.is_active = true`,
+          { replacements: { cid: carrierRow.id }, type: sequelize.QueryTypes.SELECT },
+        ).catch(() => []);
+
+        const { getIO } = require('../../config/socket');
+        const io = getIO && getIO();
+        if (io) {
+          const rtPayload = {
+            eventType: 'EirIssued',
+            title: notifTitle,
+            message: notifMessage,
+            actionUrl,
+            documentType: 'EIR',
+            documentId: referenceNo,
+            data: notifData,
+            createdAt: now.toISOString(),
+          };
+          io.to(`company:${carrierRow.id}`).emit('cargo_notification:new', rtPayload);
+          for (const u of carrierUsers) {
+            io.to(`user:${u.id}`).emit('cargo_notification:new', rtPayload);
+          }
+        }
+
+        const recipientEmail = carrierRow.companyEmail || carrierUsers.find(u => u.email)?.email || null;
+        if (recipientEmail) {
+          const { deliverMail } = require('../../utils/mailer');
+          const issuedTimeVi = now.toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+          const html = `<!doctype html><html><body style="font-family:Segoe UI,Arial,sans-serif;background:#f8fafc;padding:24px;color:#0f172a;">
+            <table width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+              <tr><td style="background:#0f172a;color:#ffffff;padding:18px 24px;">
+                <div style="font-size:12px;letter-spacing:1px;color:#fb923c;font-weight:700;">CẢNG QUỐC TẾ TIÊN SA - NEXUSPORT</div>
+                <div style="font-size:20px;font-weight:800;margin-top:4px;">PHIẾU GIAO NHẬN CONTAINER ĐIỆN TỬ (e-EIR)</div>
+              </td></tr>
+              <tr><td style="padding:20px 24px;font-size:14px;line-height:1.6;">
+                <p style="margin:0 0 12px;">Kính gửi <strong>${carrierRow.companyName || 'Quý Công ty vận tải'}</strong>,</p>
+                <p style="margin:0 0 16px;">Hệ thống NexusPort vừa phát hành phiếu giao nhận container điện tử (e-EIR) với thông tin sau:</p>
+                <table width="100%" cellpadding="8" cellspacing="0" style="border-collapse:collapse;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;">
+                  <tr><td style="color:#64748b;width:40%;">Số phiếu e-EIR</td><td><strong>${referenceNo}</strong></td></tr>
+                  <tr><td style="color:#64748b;">Số container</td><td><strong>${yardReq.container_id}</strong> (${yardReq.container_type || '40FT'})</td></tr>
+                  <tr><td style="color:#64748b;">Mã Booking</td><td>${carrierRow.bookingCode || yardReq.booking_code || '—'}</td></tr>
+                  <tr><td style="color:#64748b;">Biển số xe / Tài xế</td><td>${finalTruck} · ${finalDriver}</td></tr>
+                  <tr><td style="color:#64748b;">Số chì (Seal)</td><td>${finalSeal}</td></tr>
+                  <tr><td style="color:#64748b;">Vị trí bãi</td><td>${yardReq.yard_slot || '—'}</td></tr>
+                  <tr><td style="color:#64748b;">Tình trạng vỏ</td><td><strong>${finalCondition}</strong></td></tr>
+                  <tr><td style="color:#64748b;">Thời điểm phát hành</td><td>${issuedTimeVi}</td></tr>
+                </table>
+                <p style="margin:16px 0 0;font-size:12px;color:#64748b;">Bạn có thể xem và tải bản in đầy đủ trực tiếp trong mục <strong>Thông báo / Quản lý Booking</strong> trên cổng NexusPort.</p>
+              </td></tr>
+            </table>
+          </body></html>`;
+          deliverMail({
+            to: recipientEmail,
+            subject: `[NexusPort] Phiếu e-EIR ${referenceNo} - Container ${yardReq.container_id}`,
+            text: notifMessage,
+            html,
+          }).catch(mailErr => console.warn('[EIR Issue] Không gửi được email e-EIR:', mailErr.message));
+        }
+
+        sentToCarrier = {
+          sent: true,
+          companyId: carrierRow.id,
+          companyName: carrierRow.companyName,
+          email: recipientEmail,
+        };
+      }
+    } catch (notifyErr) {
+      console.warn('[EIR Issue] Không gửi được thông báo e-EIR về Công ty vận tải:', notifyErr.message);
+    }
+
     // 6. Phát sự kiện Realtime thông báo cho Cổng và Driver
     const formatted = {
       id: yardReq.id,
@@ -674,9 +813,10 @@ class GateOutDeliveryService {
     return {
       success: true,
       damageCharge,
+      sentToCarrier,
       message: damageCharge
-        ? `Đã phát hành e-EIR ${referenceNo} và tự động tính phí hư hỏng (${Number(damageCharge.amount).toLocaleString('vi-VN')} đ) gửi Công ty vận tải thanh toán trước khi xuất cổng.`
-        : `Đã đối soát thực địa và phát hành thành công phiếu giao nhận e-EIR: ${referenceNo}. Chờ hoàn tất giao nhận tại bãi và kiểm soát cổng ra.`,
+        ? `Đã phát hành e-EIR ${referenceNo}, gửi về Công ty vận tải và tự động tính phí hư hỏng (${Number(damageCharge.amount).toLocaleString('vi-VN')} đ) thanh toán trước khi xuất cổng.`
+        : `Đã đối soát thực địa, phát hành thành công phiếu giao nhận e-EIR: ${referenceNo}${sentToCarrier?.companyName ? ` và gửi về ${sentToCarrier.companyName}` : ''}. Chờ hoàn tất giao nhận tại bãi và kiểm soát cổng ra.`,
       eir: {
         id: persisted.receipt.id,
         referenceNo,

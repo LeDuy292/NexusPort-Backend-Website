@@ -659,6 +659,8 @@ class HardwareGateService:
         if not accepted:
             return {"success": False, "message": "Lệnh mở barie đã hết hạn, đã dùng hoặc chưa hợp lệ"}
         success = self.esp32.send_open_in()
+        if success:
+            self.barrier_state_in = "opened"
         return {"success": success, "message": "Đã gửi lệnh mở barie" if success else "Lỗi kết nối ESP32"}
 
     def manual_close_in(self) -> Dict[str, Any]:
