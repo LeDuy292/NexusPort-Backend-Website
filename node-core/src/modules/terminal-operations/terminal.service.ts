@@ -21,7 +21,8 @@ export class TerminalOperationsService {
       export_departure_at_port(e.id) AS received_at_port,
       c.status::text AS physical_status, evidence.visit_id,evidence.visit_status,evidence.position_id,evidence.slot_id,evidence.yard_slot,
       reefer.session_status AS reefer_power_status, reefer.plug_code AS reefer_plug_code,
-      damage.code AS damage_hold_code, damage.severity AS damage_hold_severity
+      damage.code AS damage_hold_code, damage.severity AS damage_hold_severity,
+      storage_fee.code AS rollover_fee_code, storage_fee.amount AS rollover_fee_amount
       FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
       JOIN containers c ON c.id=e.container_id
       -- Cont lạnh: phiên cấp điện còn mở (đang cắm điện ACTIVE hoặc mới giữ ổ AWAITING_POWER)
@@ -39,6 +40,12 @@ export class TerminalOperationsService {
           AND (e.gate_in_at IS NULL OR r.reported_at>=e.gate_in_at)
         ORDER BY r.reported_at DESC LIMIT 1
       ) damage ON true
+      -- Phí lưu bãi do rớt tàu (chủ hàng có lỗi) chưa thanh toán: chưa xếp lên chuyến mới
+      LEFT JOIN LATERAL (
+        SELECT ch.code, ch.amount FROM yard_shifting_charges ch
+        WHERE upper(ch.container_no)=upper(e.container_no) AND ch.source_key LIKE 'ROLLOVER:%' AND ch.status='UNPAID'
+        ORDER BY ch.created_at DESC LIMIT 1
+      ) storage_fee ON true
       LEFT JOIN LATERAL (
         SELECT visit.id AS visit_id,visit.visit_status,p.id AS position_id,p.slot_id,
           CASE WHEN p.id IS NOT NULL THEN concat(block.code,'-',lpad(s.bay::text,2,'0'),'-',lpad(s.row_no::text,2,'0'),'-',s.tier) END AS yard_slot

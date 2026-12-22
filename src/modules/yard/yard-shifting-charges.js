@@ -51,7 +51,10 @@ const REEFER_POWER_FEE_PER_DAY_20 = Number(process.env.REEFER_POWER_FEE_PER_DAY_
 const REEFER_POWER_FEE_PER_DAY_40 = Number(process.env.REEFER_POWER_FEE_PER_DAY_40 || 400000);
 const isPowerCharge = (row) =>
   String(row?.source_key || '').startsWith('REEFER:') || String(row?.code || '').startsWith('DN-');
-const chargeKindOf = (row) => (isPowerCharge(row) ? 'power' : isDamageCharge(row) ? 'damage' : 'shifting');
+// Phí lưu bãi do rớt tàu (tạo bởi decide_export_rollover, migration 114)
+const isStorageCharge = (row) =>
+  String(row?.source_key || '').startsWith('ROLLOVER:') || String(row?.code || '').startsWith('LB-');
+const chargeKindOf = (row) => (isStorageCharge(row) ? 'storage' : isPowerCharge(row) ? 'power' : isDamageCharge(row) ? 'damage' : 'shifting');
 const powerFeeFor = (typeText, hours) => {
   const perDay = feeFor(typeText) === FEE_20 ? REEFER_POWER_FEE_PER_DAY_20 : REEFER_POWER_FEE_PER_DAY_40;
   return Math.ceil((perDay / 24) * hours / 1000) * 1000;
@@ -437,8 +440,8 @@ async function createPayment(user, id, returnUrls = {}) {
   const orderCode = Number(`${Date.now()}`.slice(-9)) * 10 + Math.floor(Math.random() * 10);
   const amount = transferAmount(row.amount);
   const kind = chargeKindOf(row);
-  const description = `${kind === 'power' ? 'PHI DIEN' : kind === 'damage' ? 'PHI HU HONG' : 'PHI DAO'} ${String(row.container_no).slice(-7)}`.slice(0, 25);
-  const itemName = kind === 'power' ? 'Phí điện container lạnh' : kind === 'damage' ? 'Phí hư hỏng container' : 'Phí đảo container';
+  const description = `${kind === 'storage' ? 'PHI LUU BAI' : kind === 'power' ? 'PHI DIEN' : kind === 'damage' ? 'PHI HU HONG' : 'PHI DAO'} ${String(row.container_no).slice(-7)}`.slice(0, 25);
+  const itemName = kind === 'storage' ? 'Phí lưu bãi do rớt tàu' : kind === 'power' ? 'Phí điện container lạnh' : kind === 'damage' ? 'Phí hư hỏng container' : 'Phí đảo container';
   const signature = crypto.createHmac('sha256', c.checksum)
     .update(`amount=${amount}&cancelUrl=${c.cancelUrl}&description=${description}&orderCode=${orderCode}&returnUrl=${c.returnUrl}`).digest('hex');
   const data = await payosCall('POST', '/v2/payment-requests', {
@@ -468,6 +471,7 @@ async function unpaidForContainer(containerNo) {
     const damageRows = rows.filter((r) => chargeKindOf(r) === 'damage');
     const powerRows = rows.filter((r) => chargeKindOf(r) === 'power');
     const shiftingRows = rows.filter((r) => chargeKindOf(r) === 'shifting');
+    const storageRows = rows.filter((r) => chargeKindOf(r) === 'storage');
     return {
       count: rows.length,
       amount: rows.reduce((s, r) => s + Number(r.amount), 0),
@@ -483,6 +487,9 @@ async function unpaidForContainer(containerNo) {
       powerAmount: powerRows.reduce((s, r) => s + Number(r.amount), 0),
       powerCodes: powerRows.map((r) => r.code),
       powerReasons: powerRows.map((r) => r.reason).filter(Boolean),
+      storageCount: storageRows.length,
+      storageAmount: storageRows.reduce((s, r) => s + Number(r.amount), 0),
+      storageCodes: storageRows.map((r) => r.code),
     };
   } catch {
     return {
@@ -490,6 +497,7 @@ async function unpaidForContainer(containerNo) {
       damageCount: 0, damageAmount: 0, damageCodes: [], damageReasons: [],
       shiftingCount: 0, shiftingAmount: 0, shiftingCodes: [],
       powerCount: 0, powerAmount: 0, powerCodes: [], powerReasons: [],
+      storageCount: 0, storageAmount: 0, storageCodes: [],
     };
   }
 }
@@ -506,6 +514,6 @@ function startScheduler(intervalMs = 20000) {
 module.exports = {
   ensureTable, syncCharges, listCharges, createPayment, syncPayment, unpaidForContainer,
   startScheduler, feeFor, damageFeeFor, isDamageCharge, createDamageChargeForIncident,
-  syncPowerCharges, isPowerCharge, chargeKindOf, powerFeeFor,
+  syncPowerCharges, isPowerCharge, isStorageCharge, chargeKindOf, powerFeeFor,
   payosConfig, payosReady, payosCall,
 };

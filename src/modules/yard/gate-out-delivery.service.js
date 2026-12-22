@@ -504,6 +504,14 @@ class GateOutDeliveryService {
       checks.powerFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí điện container lạnh chưa thanh toán.' };
     }
 
+    if (unpaidCharges.storageCount > 0) {
+      const storageText = `Còn ${unpaidCharges.storageCount} khoản phí lưu bãi do rớt tàu chưa thanh toán (${unpaidCharges.storageAmount.toLocaleString('vi-VN')} đ: ${unpaidCharges.storageCodes.join(', ')}). Chủ hàng cần thanh toán trước khi lấy hàng ra cổng.`;
+      checks.storageFeeValid = { pass: false, status: 'UNPAID', reason: storageText, amount: unpaidCharges.storageAmount, count: unpaidCharges.storageCount, codes: unpaidCharges.storageCodes };
+      failureReasons.push(`[Phí lưu bãi rớt tàu]: ${storageText}`);
+    } else {
+      checks.storageFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí lưu bãi do rớt tàu chưa thanh toán.' };
+    }
+
     const eligible = failureReasons.length === 0;
 
     return {
@@ -578,6 +586,12 @@ class GateOutDeliveryService {
       const charges = require('./yard-shifting-charges');
       await charges.syncPowerCharges(yardReq.container_id).catch(() => 0);
       const unpaid = await charges.unpaidForContainer(yardReq.container_id);
+      if (unpaid.storageCount > 0) {
+        const err = new Error(`Container ${yardReq.container_id} còn phí lưu bãi do rớt tàu chưa thanh toán (${unpaid.storageAmount.toLocaleString('vi-VN')} đ: ${unpaid.storageCodes.join(', ')}). Chủ hàng cần thanh toán trước khi giao container.`);
+        err.statusCode = 409;
+        err.code = 'ROLLOVER_STORAGE_FEE_UNPAID';
+        throw err;
+      }
       if (unpaid.powerCount > 0) {
         const err = new Error(`Container lạnh ${yardReq.container_id} còn ${unpaid.powerCount} khoản phí điện (cấp điện quá hạn lưu bãi) chưa thanh toán: ${unpaid.powerAmount.toLocaleString('vi-VN')} đ. Công ty vận tải cần thanh toán trước khi phát hành phiếu e-EIR.`);
         err.statusCode = 409;
@@ -944,6 +958,12 @@ class GateOutDeliveryService {
       const err = new Error(`Container ${targetCont} còn ${unpaidCharges.damageCount} khoản phí hư hỏng container chưa thanh toán (${unpaidCharges.damageAmount.toLocaleString('vi-VN')} đ). Công ty vận tải cần thanh toán xong mới được cho xuất cổng.`);
       err.statusCode = 409;
       err.code = 'DAMAGE_FEE_UNPAID';
+      throw err;
+    }
+    if (unpaidCharges.storageCount > 0) {
+      const err = new Error(`Container ${targetCont} còn phí lưu bãi do rớt tàu chưa thanh toán (${unpaidCharges.storageAmount.toLocaleString('vi-VN')} đ). Chưa cho ra cổng.`);
+      err.statusCode = 409;
+      err.code = 'ROLLOVER_STORAGE_FEE_UNPAID';
       throw err;
     }
     if (unpaidCharges.shiftingCount > 0) {
