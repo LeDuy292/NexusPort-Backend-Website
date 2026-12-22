@@ -105,13 +105,18 @@ export interface ReeferTemperatureRecord {
   return_temperature: number;
   temperature_unit: 'C' | 'F';
   ambient_temperature?: number | null;
-  data_source: TempDataSource;
+  data_source: TempDataSource | 'HOURLY_AVERAGE';
   is_abnormal: boolean;
   recorded_by?: string | null;
   recorder_name?: string | null;
   device_id?: string | null;
   notes?: string | null;
   recorded_at: Date;
+  /** Điểm trung bình theo giờ, gom từ các lần đo cũ hơn 24 giờ */
+  is_aggregate?: boolean;
+  samples?: number | null;
+  min_return?: number | null;
+  max_return?: number | null;
 }
 
 export interface ReeferAlert {
