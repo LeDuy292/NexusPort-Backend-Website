@@ -156,6 +156,7 @@ export class TerminalOperationsService {
         if (!berths.available) throw new ConflictError('Đã đủ 5 tàu tại bến. Cần hoàn tất xử lý và xác nhận một tàu rời cảng trước khi đón tàu tiếp theo.');
         await client.query('UPDATE terminal_vessel_calls SET arrived_at=now(),arrived_by=$2 WHERE call_key=$1', [call.key, actor]);
         await this.syncVoyage(client, call, 'BERTHED', 'ata');
+        if (call.exportVoyageId) await this.notifyBlockedExports(client, call.key);
       } else {
         if (!call.arrived && input.action !== 'receive') throw new ValidationError('Cần xác nhận tàu cập cảng trước.');
         if (input.action === 'load' && !call.loadingAllowed) throw new ConflictError('Cần hoàn tất dỡ toàn bộ container nhập trước khi xếp hàng xuất.');
@@ -201,6 +202,34 @@ export class TerminalOperationsService {
         RETURNING occurred_at AS "occurredAt",(SELECT username FROM users WHERE id=actor_id) AS actor`, [input.requestId, call.key, input.action, actor, input, result])).rows[0];
       await client.query('COMMIT'); return withActionEvent(result, input, event);
     } catch (error) { await client.query('ROLLBACK'); throw error; } finally { this.overviewReads.clear(); client.release(); }
+  }
+  // Tàu cập cảng: báo ngay cho công ty vận tải (chủ hàng) từng container xuất chưa đủ điều kiện xếp tàu, kèm lý do,
+  // để kịp khắc phục trước khi tàu rời. Container chưa vào cảng: báo tàu rời mà chưa vào thì hủy lịch, không cho vào muộn.
+  private async notifyBlockedExports(client: PoolClient, callKey: string) {
+    const call = await this.find(client, callKey);
+    const vessel = `${call.vesselName || ''} / ${call.voyageNumber || ''}`.trim();
+    for (const c of (call.exports || []) as Document[]) {
+      if (c.loadingStatus !== 'BLOCKED' || !c.export_booking_id) continue;
+      const atPort = !!(c.received_at_port || c.gate_in_at);
+      const reasons: string[] = (c.blockedReasons || []).filter(Boolean);
+      const title = atPort
+        ? `Container ${c.container_no} chưa đủ điều kiện xếp tàu ${vessel}`
+        : `Container ${c.container_no} chưa vào cảng, tàu ${vessel} đã cập`;
+      const message = atPort
+        ? `Lý do: ${reasons.join('; ') || 'chưa đạt điều kiện xếp tàu'}. Cần khắc phục trước khi tàu rời; nếu không, container sẽ rớt tàu và phát sinh phí lưu bãi theo lỗi.`
+        : `Container chưa vào cảng${reasons.length ? ` (${reasons.join('; ')})` : ''}. Nếu tàu rời mà container chưa vào, hồ sơ hạ hàng và lịch hẹn cổng của chuyến này bị hủy, xe không được vào cảng nữa.`;
+      await client.query(`INSERT INTO cargo_notifications(recipient_user_id,recipient_company_id,recipient_role,event_type,direction,priority,
+          title,message,data,action_type,action_label,action_url,document_type,document_id,dedup_key)
+        SELECT cu.user_id,b.carrier_id,u.role,'ExportLoadingBlocked','export','urgent',$2,$3,
+          jsonb_build_object('exportContainerId',$1::uuid,'containerNumber',$4::text,'callKey',$5::text,'reasons',$6::jsonb,'atPort',$7::boolean),
+          'view_details','Xem đơn dịch vụ','/services','EXPORT_CONTAINER',$1::text,
+          'loading-blocked:'||$1||':'||md5($6::text)||':'||cu.user_id
+        FROM export_booking_containers e JOIN export_bookings b ON b.id=e.export_booking_id
+        JOIN carrier_users cu ON cu.carrier_id=b.carrier_id JOIN users u ON u.id=cu.user_id AND u.is_active
+        WHERE e.id=$1 AND NOT EXISTS(SELECT 1 FROM cargo_notifications x
+          WHERE x.dedup_key='loading-blocked:'||$1||':'||md5($6::text)||':'||cu.user_id) ON CONFLICT DO NOTHING`,
+        [c.id, title, message, c.container_no, callKey, JSON.stringify(reasons), atPort]);
+    }
   }
   private async syncVoyage(client: PoolClient, call: Document, status: string, field: 'ata'|'atd') {
     await client.query(`UPDATE shipping_line_documents SET data=data || jsonb_build_object('status',$2::text,$3::text,now()),updated_at=now() WHERE kind='VOYAGE' AND doc_key=ANY($1::text[])`, [call.documentKeys, status, field]);
