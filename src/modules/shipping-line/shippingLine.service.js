@@ -1829,6 +1829,22 @@ class ShippingLineService {
   // ═══════════════════════════════════════════════════════════════════════════
   async verifyEdoForGateOut(containerNumber, { transaction, bookingId } = {}) {
     const cleanNo = (containerNumber || '').toUpperCase().trim();
+    // Cont xuất rớt tàu, chủ hàng lấy hàng về: căn cứ giao là lệnh lấy hàng về đã duyệt (không có e-D/O).
+    const takeBack = await repo.sequelize.query(`SELECT t.request_id, t.pickup_deadline, b.booking_code
+        FROM export_takeback_pickups t JOIN bookings b ON b.id=t.gate_booking_id
+       WHERE upper(trim(t.container_no))=:container AND t.completed_at IS NULL
+         AND b.status::text NOT IN ('canceled','rejected','expired')
+         AND (CAST(:bookingId AS uuid) IS NULL OR t.gate_booking_id=CAST(:bookingId AS uuid))
+       LIMIT 1`,
+    {replacements:{container:cleanNo,bookingId:bookingId || null},type:QueryTypes.SELECT,transaction}).catch(() => []);
+    if (takeBack.length) {
+      return {
+        canGateOut: true,
+        status: 'TAKEBACK_APPROVED',
+        reason: `Lấy hàng về theo lệnh ${takeBack[0].booking_code} (cont xuất rớt tàu, quyết định đã duyệt) - không dùng e-D/O.`,
+        edo: { edoNumber: null, blNumber: null, consignee: null, validUntil: null, pickupDepot: null, takeBackBooking: takeBack[0].booking_code },
+      };
+    }
     const stays = await repo.sequelize.query(`SELECT DISTINCT v.bl_booking_no AS bl FROM container_visits v
       JOIN containers c ON c.id=v.container_id WHERE upper(trim(c.container_no))=:container
       AND v.visit_status='active' AND NULLIF(trim(v.bl_booking_no),'') IS NOT NULL

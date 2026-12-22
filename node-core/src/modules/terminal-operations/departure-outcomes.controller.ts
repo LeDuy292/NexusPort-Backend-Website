@@ -45,7 +45,18 @@ export function createDepartureOutcomesRouter(execute = query) {
           'decidedBy',(SELECT jsonb_build_object('name',COALESCE(NULLIF(u.full_name,''),u.username),'username',u.username,'role',u.role) FROM users u WHERE u.id=r.decided_by),
           'toVoyage',CASE WHEN tv.id IS NOT NULL THEN jsonb_build_object('id',tv.id,'vesselName',tv.vessel_name,'voyageNumber',tv.voyage_number,'etd',tv.etd,'cyCutoff',tv.cy_cutoff) END,
           'newBookingNo',nb.booking_no,'storageDays',r.storage_days,'storageFee',r.storage_fee_vnd,'storageChargeCode',r.storage_charge_code,
-          'storageChargeStatus',(SELECT ch.status FROM yard_shifting_charges ch WHERE ch.code=r.storage_charge_code))
+          'storageChargeStatus',(SELECT ch.status FROM yard_shifting_charges ch WHERE ch.code=r.storage_charge_code),
+          'storageCharges',(SELECT jsonb_build_object('total',COALESCE(sum(ch.amount),0),'unpaid',COALESCE(sum(ch.amount) FILTER(WHERE ch.status='UNPAID'),0),
+              'count',count(*),'unpaidCodes',COALESCE(jsonb_agg(ch.code) FILTER(WHERE ch.status='UNPAID'),'[]'::jsonb))
+            FROM yard_shifting_charges ch WHERE ch.source_key LIKE 'ROLLOVER:'||r.id::text||'%'),
+          'takeBack',(SELECT jsonb_build_object('deadline',tb.pickup_deadline,'overdue',tb.completed_at IS NULL AND tb.pickup_deadline<now(),
+              'completedAt',tb.completed_at,'chargedDays',tb.charged_days,'ratePerDay',tb.rate_per_day,'feeStartAt',tb.fee_start_at,
+              'booking',CASE WHEN gb.id IS NOT NULL THEN jsonb_build_object('id',gb.id,'code',gb.booking_code,'status',gb.status::text,
+                'appointmentStart',gb.appointment_start,'appointmentEnd',gb.appointment_end,'driverId',gb.driver_id,'truckId',gb.truck_id,
+                'driverName',COALESCE(dr.full_name,gb.driver_name),'plate',COALESCE(tk.plate_number,gb.vehicle_plate),
+                'gatedIn',EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=gb.id AND g.gate_type='gate_in' AND g.status='completed')) END)
+            FROM export_takeback_pickups tb LEFT JOIN bookings gb ON gb.id=tb.gate_booking_id
+            LEFT JOIN drivers dr ON dr.id=gb.driver_id LEFT JOIN trucks tk ON tk.id=gb.truck_id WHERE tb.request_id=r.id))
         FROM export_rollover_requests r LEFT JOIN export_voyages tv ON tv.id=r.to_voyage_id LEFT JOIN export_bookings nb ON nb.id=r.new_export_booking_id
         WHERE r.outcome_id=o.id ORDER BY r.requested_at DESC LIMIT 1) AS rollover,
       (SELECT COALESCE(jsonb_agg(jsonb_build_object('decision',r.decision,'status',r.status,'requestedAt',r.requested_at,'decidedAt',r.decided_at,'decisionNote',r.decision_note,
@@ -124,6 +135,7 @@ export function createDepartureOutcomesRouter(execute = query) {
   // ---- Xử lý cont rớt tàu: chủ hàng chọn, hãng tàu xác nhận. Kiểm tra nghiệp vụ & quyền nằm trong hàm DB (migration 114).
   const rate20=Number(process.env.ROLLOVER_STORAGE_FEE_PER_DAY_20||50000), rate40=Number(process.env.ROLLOVER_STORAGE_FEE_PER_DAY_40||100000);
   const freeDays=Number(process.env.FREE_STORAGE_DAYS||5);
+  const pickupDays=Number(process.env.ROLLOVER_TAKEBACK_PICKUP_DAYS||3);
   const business=async<T>(fn:()=>Promise<T>)=>{
     try { return await fn(); }
     catch(e:any){ if(['P0001','23514','23505'].includes(e?.code)) throw new ConflictError(e.code==='23505'?'Container đã có yêu cầu xử lý đang chờ hoặc đã được duyệt.':e.message); throw e; }
@@ -147,6 +159,11 @@ export function createDepartureOutcomesRouter(execute = query) {
     const id=uuid(req.params.id,'Mã đối soát');
     const body=z.object({decision:z.enum(['NEXT_VOYAGE','TAKE_BACK']),toVoyageId:z.string().uuid().nullish(),note:z.string().max(500).nullish()}).safeParse(req.body||{});
     if(!body.success) throw new ValidationError('Chọn hướng xử lý hợp lệ (đi chuyến sau kèm chuyến tàu, hoặc lấy hàng về).');
+    if(body.data.decision==='TAKE_BACK'){
+      // Lấy hàng về: duyệt tự động (không cần hãng tàu), mở lệnh lấy cont với hạn lấy (mặc định 3 ngày).
+      const out=await business(()=>execute('SELECT take_back_export_rollover($1,$2,$3,$4,$5,$6,$7) AS result',[id,actor.id,body.data.note??null,rate20,rate40,freeDays,pickupDays]));
+      return sendSuccess(res,{result:out.rows[0].result,item:await read(req,id)});
+    }
     const out=await business(()=>execute('SELECT request_export_rollover($1,$2,$3,$4,$5) AS id',[id,body.data.decision,body.data.toVoyageId??null,actor.id,body.data.note??null]));
     sendSuccess(res,{requestId:out.rows[0].id,item:await read(req,id)});
   }catch(e){next(e)}});
@@ -166,6 +183,28 @@ export function createDepartureOutcomesRouter(execute = query) {
     const r=(await execute(`SELECT id FROM export_rollover_requests WHERE outcome_id=$1 AND status='PENDING_LINE'`,[id])).rows[0];
     if(!r) throw new ConflictError('Không có yêu cầu đang chờ xác nhận.');
     const out=await business(()=>execute('SELECT decide_export_rollover($1,$2,$3,$4,$5,$6,$7) AS result',[r.id,actor.id,body.data.approve,body.data.note??null,rate20,rate40,freeDays]));
+    sendSuccess(res,{result:out.rows[0].result,item:await read(req,id)});
+  }catch(e){next(e)}});
+  // ---- Lấy hàng về: công ty vận tải đặt lịch, gán xe & tài xế cho lệnh lấy cont đã duyệt (migration 116).
+  const openTakeBack=async(outcomeId:string)=>(await execute(`SELECT tb.request_id,tb.carrier_id FROM export_takeback_pickups tb
+      JOIN export_rollover_requests r ON r.id=tb.request_id WHERE r.outcome_id=$1 AND r.status='APPROVED' AND r.decision='TAKE_BACK'`,[outcomeId])).rows[0];
+  router.get('/:id/take-back/fleet',async(req:AuthorizedRequest,res,next)=>{try{
+    const actor=req.departureUser!; if(!carriers.includes(actor.role)) throw new ForbiddenError();
+    const id=uuid(req.params.id,'Mã đối soát');
+    await read(req,id); // kiểm tra quyền xem đúng container của công ty
+    const tb=await openTakeBack(id); if(!tb) throw new ConflictError('Container chưa có lệnh lấy hàng về.');
+    const drivers=(await execute(`SELECT d.id,d.full_name AS "fullName",d.phone FROM drivers d WHERE d.carrier_id=$1 AND d.status::text='active' ORDER BY d.full_name`,[tb.carrier_id])).rows;
+    const trucks=(await execute(`SELECT t.id,t.plate_number AS "plateNumber",t.driver_id AS "driverId" FROM trucks t WHERE t.carrier_id=$1 AND t.status::text='active' ORDER BY t.plate_number`,[tb.carrier_id])).rows;
+    sendSuccess(res,{drivers,trucks});
+  }catch(e){next(e)}});
+  router.post('/:id/take-back/schedule',async(req:AuthorizedRequest,res,next)=>{try{
+    const actor=req.departureUser!; if(!carriers.includes(actor.role)) throw new ForbiddenError('Chỉ công ty vận tải được đặt lịch lấy hàng.');
+    const id=uuid(req.params.id,'Mã đối soát');
+    const body=z.object({driverId:z.string().uuid(),truckId:z.string().uuid(),appointmentStart:z.string().datetime({offset:true}),appointmentEnd:z.string().datetime({offset:true})}).safeParse(req.body||{});
+    if(!body.success) throw new ValidationError('Chọn tài xế, xe và khung giờ lấy hàng hợp lệ.');
+    const tb=await openTakeBack(id); if(!tb) throw new ConflictError('Container chưa có lệnh lấy hàng về.');
+    const out=await business(()=>execute('SELECT schedule_export_takeback($1,$2,$3,$4,$5,$6) AS result',
+      [tb.request_id,actor.id,body.data.driverId,body.data.truckId,body.data.appointmentStart,body.data.appointmentEnd]));
     sendSuccess(res,{result:out.rows[0].result,item:await read(req,id)});
   }catch(e){next(e)}});
   return router;
