@@ -7,6 +7,7 @@ const { getNewManifestAppointment } = require('./manifest-appointment');
 const admission = require('./yard-admission');
 const { normalizeYardPosition } = require('../../utils/yard-position');
 const { matchRegistration } = require('./manifest-booking-source');
+const { synchronizedBookingStatus } = require('./booking-approval');
 const query = (sql, replacements = {}, transaction) => sequelize.query(sql, { replacements, transaction, type: QueryTypes.SELECT });
 
 const DEFAULT_CARRIER_ID = 'c1010101-0000-0000-0000-000000000001';
@@ -183,9 +184,7 @@ async function syncSingleManifestBooking(gb, context) {
       throw fail('Chưa có lượt tiếp nhận đúng B/L của booking. Không tự dùng lượt lưu bãi khác hoặc tạo giả lượt hạ bãi.');
     }
 
-    const bookingStatus = (gbStatus === 'ready' || gb.portBillPaid === true || String(gb.paymentStatus || '').toLowerCase() === 'paid')
-      ? 'ready'
-      : 'approved';
+    const bookingStatus = synchronizedBookingStatus(gb, existing);
     const gateType = bookingType === 'pickup' ? 'GateOut' : 'GateIn';
     const description = normalizeYardPosition(gb.autoYardSlot?.posCode || gb.autoYardSlot?.slotName || gb.yardSlot) || null;
 
@@ -199,7 +198,7 @@ async function syncSingleManifestBooking(gb, context) {
          VALUES
           (:carrierId, :driverId, :truckId, :truckId, :vehiclePlate, :driverName,
            :bookingCode, :bookingType::booking_type, :status::booking_status, :appointmentStart, :appointmentEnd,
-           :gateType, :description, now(), :appointmentStart, :appointmentEnd, now(), now())
+           :gateType, :description, CASE WHEN :status IN ('approved','ready') THEN now() END, :appointmentStart, :appointmentEnd, now(), now())
          RETURNING id`,
         {
           carrierId,
@@ -231,7 +230,7 @@ async function syncSingleManifestBooking(gb, context) {
                vehicle_plate = :vehiclePlate, driver_name = :driverName,
                booking_type = :bookingType::booking_type, status = :status::booking_status,
                gate_type = :gateType, description = :description,
-               approved_at = COALESCE(approved_at, now()), updated_at = now()
+               approved_at = CASE WHEN :status IN ('approved','ready') THEN COALESCE(approved_at, now()) ELSE NULL END, updated_at = now()
            WHERE id = :bookingId`,
           {
             bookingId,
@@ -377,7 +376,9 @@ function extractEportRegistrationTrips(regRows) {
         appointmentEnd: trip?.appointmentEnd || null,
         paymentStatus: isPaid ? 'Paid' : 'Unpaid',
         portBillPaid: isPaid,
-        status: isPaid ? 'Ready' : 'Approved',
+        approvalStatus: row.approvalStatus,
+        status: ['APPROVED', 'NOT_REQUIRED'].includes(String(row.approvalStatus || '').toUpperCase())
+          && ['APPROVED', 'RECEIVED', 'CONFIRMED'].includes(ordStatus) ? (isPaid ? 'Ready' : 'Approved') : 'Pending',
       };
 
       const dirKey = `${flow}:${containerNo}`;
@@ -488,9 +489,8 @@ async function syncManifestGateBookings() {
               appointmentEnd: matchedEport.appointmentEnd || gb.appointmentEnd,
               paymentStatus: matchedEport.portBillPaid ? 'Paid' : (gb.paymentStatus || matchedEport.paymentStatus),
               portBillPaid: Boolean(gb.portBillPaid || matchedEport.portBillPaid),
-              status: matchedEport.portBillPaid
-                ? 'Ready'
-                : (['ready', 'approved'].includes(String(gb.status || '').toLowerCase()) ? gb.status : 'Approved'),
+              approvalStatus: matchedEport.approvalStatus,
+              status: matchedEport.status,
             };
           } else if (gb?.eportOrderId && closedOrderIds.has(String(gb.eportOrderId))) {
             gb = { ...gb, status: 'Rejected', licensePlate: null, driverName: null, transportSubmitted: false };
@@ -544,6 +544,7 @@ async function syncManifestGateBookings() {
           eportOrderNumber: eportTrip.eportOrderNumber,
           paymentStatus: eportTrip.paymentStatus,
           portBillPaid: eportTrip.portBillPaid,
+          approvalStatus: eportTrip.approvalStatus,
         }, context);
       } catch (err) {
         console.warn('[syncManifestGateBookings] Direct ePort sync skipped:', bookingCode, err.message);
