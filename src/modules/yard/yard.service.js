@@ -4,6 +4,7 @@ const { formatYardPosition, normalizeYardPosition } = require('../../utils/yard-
 const { Op } = require('sequelize');
 const { assertDriverHandedOver, getDriverHandoverStatus } = require('./gate-out-handover-guard');
 const { sequelize } = require('../../config/database');
+const evidenceStorage = require('../../utils/evidenceStorage');
 const { validate: isUuid } = require('uuid');
 const { YardGateOutRequest } = require('../../models/YardGateOutRequest');
 const { TransportTrip } = require('../../models/TransportTrip');
@@ -310,9 +311,17 @@ async function getGateOutRequests({ direction = 'inbound', status, search, urgen
     const conts = validRows.map(r => String(r.container_id || '').toUpperCase()).filter(Boolean);
     if (conts.length) {
       const [eirRows] = await sequelize.query(
-        `SELECT DISTINCT ON (UPPER(raw_payload->>'containerNumber')) UPPER(raw_payload->>'containerNumber') AS cont, reference_no, issued_at
+        `SELECT DISTINCT ON (UPPER(raw_payload->>'containerNumber')) UPPER(raw_payload->>'containerNumber') AS cont, reference_no, issued_at,
+                raw_payload->'damagePhotos' AS photos, raw_payload->'damageDetails' AS "damageDetails", (raw_payload->>'hasDamage')::boolean AS "hasDamage"
            FROM eir_transactions WHERE activity = 'out' AND eir_status = 'issued' AND UPPER(raw_payload->>'containerNumber') IN (:conts)
           ORDER BY UPPER(raw_payload->>'containerNumber'), issued_at DESC`, { replacements: { conts } });
+      // Ảnh EIR lưu dạng khóa S3: ký thành link có hạn để mở lại phiếu đã phát hành vẫn thấy ảnh.
+      for (const e of eirRows) {
+        const list = Array.isArray(e.photos) ? e.photos : [];
+        e.photos = (await Promise.all(list.map(async (k) => {
+          try { return await evidenceStorage.link(k); } catch { return null; }
+        }))).filter(Boolean);
+      }
       eirByContainer = new Map(eirRows.map(e => [e.cont, e]));
     }
   } catch (err) {
@@ -323,7 +332,13 @@ async function getGateOutRequests({ direction = 'inbound', status, search, urgen
     requests: validRows.map(r => {
       const item = formatGateOutRequest(r, slotMap, liveSlotByContainer);
       const eir = eirByContainer.get(String(r.container_id || '').toUpperCase());
-      if (eir) { item.eirReferenceNo = item.eirReferenceNo || eir.reference_no; item.eirIssuedAt = eir.issued_at; }
+      if (eir) {
+        item.eirReferenceNo = item.eirReferenceNo || eir.reference_no;
+        item.eirIssuedAt = eir.issued_at;
+        if (eir.photos.length && !(Array.isArray(item.damagePhotos) && item.damagePhotos.length)) item.damagePhotos = eir.photos;
+        if (eir.hasDamage != null && item.hasDamage == null) item.hasDamage = eir.hasDamage;
+        if (Array.isArray(eir.damageDetails) && !(Array.isArray(item.damageDetails) && item.damageDetails.length)) item.damageDetails = eir.damageDetails;
+      }
       return item;
     }),
     total: validRows.length,

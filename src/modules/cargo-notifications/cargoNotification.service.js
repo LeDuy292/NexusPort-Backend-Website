@@ -4,6 +4,16 @@ const { sequelize } = require('../../config/database');
 const { getIO } = require('../../config/socket');
 const shippingLineService = require('../shipping-line/shippingLine.service');
 const { recordDocumentEvent } = require('../document-workflow/documentEvents');
+const evidenceStorage = require('../../utils/evidenceStorage');
+
+// Ảnh EIR được lưu dưới dạng khóa S3; ký lại thành link có hạn để trình duyệt hiển thị được.
+async function signPhotos(photos) {
+  if (!Array.isArray(photos)) return [];
+  const links = await Promise.all(photos.map(async (p) => {
+    try { return await evidenceStorage.link(p); } catch { return null; }
+  }));
+  return links.filter(Boolean);
+}
 
 /**
  * Format ngày giờ theo chuẩn tiếng Việt
@@ -1268,7 +1278,7 @@ class CargoNotificationService {
     if (type === 'all' || type === 'EIR') {
       try {
         let eirSql = `
-          SELECT e.id, e.reference_no, e.activity, e.eir_status, e.plate_number, e.driver_name,
+          SELECT e.id, e.reference_no, e.activity, e.eir_status, e.plate_number,
                  e.customer_name, e.transport_company_name, e.empty_return_place, e.check_in_at,
                  e.check_out_at, e.issued_at, e.bl_booking_no, e.sound_damage_code, e.remark,
                  e.gate_label, e.terminal_signatory, e.transportation_signatory, e.raw_payload
@@ -1343,16 +1353,16 @@ class CargoNotificationService {
             condition: e.sound_damage_code || rp.condition || null,
             hasDamage: Boolean(rp.hasDamage),
             damageDetails: Array.isArray(rp.damageDetails) ? rp.damageDetails : [],
-            damagePhotos: Array.isArray(rp.damagePhotos) ? rp.damagePhotos : [],
+            damagePhotos: await signPhotos(rp.damagePhotos),
             truckPlate: e.plate_number,
-            driverName: e.driver_name || e.transportation_signatory || null,
+            driverName: rp.driverName || e.transportation_signatory || null,
             emptyDepot: e.empty_return_place,
             emptyReturnDepot: e.empty_return_place,
             gateName: e.gate_label || null,
             customerName: e.customer_name || e.transport_company_name,
             transportCompany: e.transport_company_name || e.customer_name,
             terminalSignatory: e.terminal_signatory || null,
-            transportationSignatory: e.transportation_signatory || e.driver_name || null,
+            transportationSignatory: e.transportation_signatory || rp.driverName || null,
             summary: `${isOut ? 'Cổng ra (Gate Out)' : 'Cổng vào (Gate In)'}${contNo ? ` · Cont ${contNo}` : ''} · Xe ${e.plate_number || 'N/A'}${e.empty_return_place ? ` · Nơi trả vỏ: ${e.empty_return_place}` : ''}`,
           });
         }
