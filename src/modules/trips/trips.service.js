@@ -580,6 +580,15 @@ async function findAndValidateTrip(tripId, driverId, expectedStatus, transaction
 async function advanceStatus(tripId, driverId, requiredStatus, newStatus, timeField, note = null) {
   const result = await sequelize.transaction(async (t) => {
     const trip = await findAndValidateTrip(tripId, driverId, requiredStatus, t);
+    if (['Assigned', 'Acknowledged', 'Vehicle Picked Up', 'Container Picked Up'].includes(requiredStatus)) {
+      const bookings = trip.booking_id ? await sequelize.query(
+        'SELECT status::text AS status FROM bookings WHERE id=:bookingId FOR UPDATE',
+        { replacements: { bookingId: trip.booking_id }, transaction: t, type: require('sequelize').QueryTypes.SELECT },
+      ) : [];
+      if (!bookings.length || !['approved', 'ready'].includes(String(bookings[0].status).toLowerCase())) {
+        throw Object.assign(new Error('Booking chưa được duyệt. Chưa thể bắt đầu hành trình hoặc nhận lệnh gọi.'), { statusCode: 409 });
+      }
+    }
     const fromStatus = trip.status;
 
     trip.status = newStatus;

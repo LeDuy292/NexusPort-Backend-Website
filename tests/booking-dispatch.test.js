@@ -23,6 +23,12 @@ const id = '11111111-1111-1111-1111-111111111111';
 const now = new Date('2026-10-17T03:00:00Z');
 const base = { id, driverId: 'driver-profile', status: 'approved', appointmentStart: '2026-10-17T03:00:00Z', appointmentEnd: '2026-10-17T04:00:00Z', dispatch: null };
 const token = role => generateToken({ id, role });
+test.each(['arrive','ready','acknowledge'])('pending booking rejects driver %s before any dispatch writes', async action => {
+ sequelize.query.mockReset();
+ sequelize.query.mockResolvedValueOnce([{id}]).mockResolvedValueOnce([{...base,status:'pending',dispatch:{status:'called',version:2}}]);
+ await expect(service.act(id,'Driver',id,action,{expectedVersion:2})).rejects.toThrow('chưa được duyệt');
+ expect(sequelize.query.mock.calls.some(([sql])=>/INSERT INTO booking_dispatch_state/.test(sql))).toBe(false);
+});
 beforeEach(() => { sequelize.query.mockReset(); User.findByPk.mockResolvedValue({is_active:true}); });
 test('arrival opens exactly 72 hours before appointment, including across dates', () => {
   const beforeWindow = new Date('2026-10-14T02:59:59.999Z');
