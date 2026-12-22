@@ -44,6 +44,16 @@ router.get('/containers', authenticate,
     } catch (error) { next(error); }
   });
 
+router.get('/containers/:containerNo/documents', authenticate,
+  authorize('Yard Operator', 'Dispatcher', 'Administrator', 'Gate Officer', 'Transport Company', 'Carrier Staff'),
+  async (req, res, next) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      const data = await require('./yard-containers').getContainerDocuments(req.params.containerNo);
+      res.json({ success: true, data });
+    } catch (error) { next(error); }
+  });
+
 // Báo cáo sự cố / hư hỏng tại bãi: nhân viên bãi gửi, Dispatcher nhận và xử lý.
 const incidentActor = (req) => ({
   id: req.user && req.user.id,

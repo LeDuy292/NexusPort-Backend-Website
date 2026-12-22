@@ -1250,42 +1250,110 @@ class CargoNotificationService {
    * THEO DÕI CHỨNG TỪ CHO CHỦ HÀNG (EIR, e-D/O, B/L, ARRIVAL NOTICE, BOOKING)
    * Người 1 không sửa chứng từ, chỉ hiển thị và dẫn đến hành động (Mục 7.2).
    */
-  async getDocuments({ type = 'all', search = '', limit = 30, offset = 0 }) {
+  async getDocuments({ type = 'all', search = '', limit = 30, offset = 0, carrierId = null, userId = null }) {
     const docs = [];
     const s = (search || '').trim().toLowerCase();
+
+    // Xác định carrierId thật từ userId nếu token chưa gắn carrierId trực tiếp
+    let effectiveCarrierId = carrierId || null;
+    if (!effectiveCarrierId && userId) {
+      const [cu] = await sequelize.query(
+        `SELECT carrier_id AS "carrierId" FROM carrier_users WHERE user_id = :uid LIMIT 1`,
+        { replacements: { uid: userId }, type: sequelize.QueryTypes.SELECT },
+      ).catch(() => []);
+      effectiveCarrierId = cu?.carrierId || null;
+    }
 
     // 1. EIR Transactions
     if (type === 'all' || type === 'EIR') {
       try {
         let eirSql = `
-          SELECT id, reference_no, activity, eir_status, plate_number, customer_name,
-                 transport_company_name, empty_return_place, check_in_at, check_out_at,
-                 issued_at, bl_booking_no, sound_damage_code, remark
-          FROM eir_transactions
+          SELECT e.id, e.reference_no, e.activity, e.eir_status, e.plate_number, e.driver_name,
+                 e.customer_name, e.transport_company_name, e.empty_return_place, e.check_in_at,
+                 e.check_out_at, e.issued_at, e.bl_booking_no, e.sound_damage_code, e.remark,
+                 e.gate_label, e.terminal_signatory, e.transportation_signatory, e.raw_payload
+          FROM eir_transactions e
+          WHERE 1=1
         `;
         const eirRepl = {};
+        if (effectiveCarrierId) {
+          eirSql += ` AND (
+            EXISTS (
+              SELECT 1 FROM bookings b
+              WHERE b.carrier_id = :carrierId
+                AND (
+                  (e.bl_booking_no IS NOT NULL AND UPPER(b.booking_code) = UPPER(e.bl_booking_no))
+                  OR EXISTS (
+                    SELECT 1 FROM booking_containers bc
+                    JOIN containers c ON c.id = bc.container_id
+                    WHERE bc.booking_id = b.id
+                      AND UPPER(c.container_no) = UPPER(COALESCE(e.raw_payload->>'containerNumber', ''))
+                  )
+                )
+            )
+            OR EXISTS (
+              SELECT 1 FROM carriers ca
+              WHERE ca.id = :carrierId
+                AND (
+                  UPPER(COALESCE(e.transport_company_name, '')) = UPPER(ca.company_name)
+                  OR UPPER(COALESCE(e.customer_name, '')) = UPPER(ca.company_name)
+                )
+            )
+            OR EXISTS (
+              SELECT 1 FROM cargo_notifications cn
+              WHERE cn.recipient_company_id = :carrierId
+                AND cn.document_type = 'EIR'
+                AND cn.document_id = e.reference_no
+            )
+          )`;
+          eirRepl.carrierId = effectiveCarrierId;
+        }
         if (s) {
-          eirSql += ` WHERE (reference_no ILIKE :s OR bl_booking_no ILIKE :s OR plate_number ILIKE :s OR customer_name ILIKE :s)`;
+          eirSql += ` AND (e.reference_no ILIKE :s OR e.bl_booking_no ILIKE :s OR e.plate_number ILIKE :s OR e.customer_name ILIKE :s OR COALESCE(e.raw_payload->>'containerNumber', '') ILIKE :s)`;
           eirRepl.s = `%${s}%`;
         }
-        eirSql += ` ORDER BY COALESCE(issued_at, check_in_at, created_at) DESC LIMIT 20`;
+        eirSql += ` ORDER BY COALESCE(e.issued_at, e.check_in_at, e.created_at) DESC LIMIT 50`;
         const eirList = await sequelize.query(eirSql, { replacements: eirRepl, type: sequelize.QueryTypes.SELECT });
 
         for (const e of eirList) {
+          const rp = (e.raw_payload && typeof e.raw_payload === 'object') ? e.raw_payload : {};
+          const contNo = rp.containerNumber || rp.containerId || null;
+          const isOut = String(e.activity || '').toLowerCase() === 'out' || String(e.activity || '').toUpperCase() === 'GATE_OUT';
           docs.push({
             id: e.id,
             documentType: 'EIR',
             documentNumber: e.reference_no || 'EIR-N/A',
+            referenceNo: e.reference_no || 'EIR-N/A',
             title: `Phiếu giao nhận container điện tử (e-EIR) - ${e.reference_no}`,
-            direction: e.activity === 'GATE_OUT' ? 'import' : 'export',
-            activity: e.activity,
+            direction: isOut ? 'import' : 'export',
+            activity: isOut ? 'out' : 'in',
             status: e.eir_status || 'ISSUED',
             issueDate: e.issued_at || e.check_in_at,
+            issuedAt: e.issued_at || e.check_in_at,
+            checkInAt: e.check_in_at,
+            checkOutAt: e.check_out_at,
             relatedNumber: e.bl_booking_no,
+            blBookingNo: e.bl_booking_no,
+            containerId: contNo,
+            containerNo: contNo,
+            containerType: rp.containerType || null,
+            grossWeight: rp.grossWeightKg || null,
+            sealNumber: rp.sealNumber || null,
+            yardSlot: rp.yardSlot || null,
+            condition: e.sound_damage_code || rp.condition || null,
+            hasDamage: Boolean(rp.hasDamage),
+            damageDetails: Array.isArray(rp.damageDetails) ? rp.damageDetails : [],
+            damagePhotos: Array.isArray(rp.damagePhotos) ? rp.damagePhotos : [],
             truckPlate: e.plate_number,
+            driverName: e.driver_name || e.transportation_signatory || null,
             emptyDepot: e.empty_return_place,
+            emptyReturnDepot: e.empty_return_place,
+            gateName: e.gate_label || null,
             customerName: e.customer_name || e.transport_company_name,
-            summary: `${e.activity === 'GATE_OUT' ? 'Cổng ra (Gate Out)' : 'Cổng vào (Gate In)'} · Xe ${e.plate_number || 'N/A'}${e.empty_return_place ? ` · Nơi trả vỏ: ${e.empty_return_place}` : ''}`,
+            transportCompany: e.transport_company_name || e.customer_name,
+            terminalSignatory: e.terminal_signatory || null,
+            transportationSignatory: e.transportation_signatory || e.driver_name || null,
+            summary: `${isOut ? 'Cổng ra (Gate Out)' : 'Cổng vào (Gate In)'}${contNo ? ` · Cont ${contNo}` : ''} · Xe ${e.plate_number || 'N/A'}${e.empty_return_place ? ` · Nơi trả vỏ: ${e.empty_return_place}` : ''}`,
           });
         }
       } catch (err) {
