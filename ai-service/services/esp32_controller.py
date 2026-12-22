@@ -226,6 +226,26 @@ class ESP32Controller:
             logger.debug("[ESP32] Error auto-detecting port: %s", e)
         return None
 
+    def _open_port_no_reset(self, port_name: str):
+        """Mở cổng Serial với DTR=False, RTS=False ngay trước khi open() để tránh kích auto-reset ESP32."""
+        ser = serial.Serial()
+        ser.port = port_name
+        ser.baudrate = self.baud
+        ser.timeout = 1
+        ser.write_timeout = 2
+        try:
+            ser.dtr = False
+            ser.rts = False
+        except Exception:
+            pass
+        ser.open()
+        try:
+            ser.dtr = False
+            ser.rts = False
+        except Exception:
+            pass
+        return ser
+
     def _open_serial(self) -> bool:
         """Mở cổng Serial, tự dò tìm cổng nếu cổng chỉ định không tồn tại."""
         if serial is None:
@@ -234,18 +254,8 @@ class ESP32Controller:
         target_port = self.port
         try:
             with self._serial_lock:
-                self._serial = serial.Serial(
-                    port=target_port,
-                    baudrate=self.baud,
-                    timeout=1,
-                    write_timeout=2,
-                )
-                try:
-                    self._serial.dtr = False
-                    self._serial.rts = False
-                except Exception:
-                    pass
-            time.sleep(2)  # Chờ ESP32 reset sau khi mở cổng
+                self._serial = self._open_port_no_reset(target_port)
+            time.sleep(0.5)  # Chờ đường truyền ổn định (không kích reset ESP32)
             self.connected = True
             self._logged_disconnected = False
             logger.info("[ESP32] Đã kết nối thành công tới %s @ %d baud", target_port, self.baud)
@@ -257,14 +267,9 @@ class ESP32Controller:
                 logger.info("[ESP32] Không tìm thấy %s, tự động chuyển sang %s (CH340/CP210x detected)", target_port, detected_port)
                 try:
                     with self._serial_lock:
-                        self._serial = serial.Serial(
-                            port=detected_port,
-                            baudrate=self.baud,
-                            timeout=1,
-                            write_timeout=2,
-                        )
+                        self._serial = self._open_port_no_reset(detected_port)
                     self.port = detected_port
-                    time.sleep(2)
+                    time.sleep(0.5)
                     self.connected = True
                     self._logged_disconnected = False
                     logger.info("[ESP32] Đã kết nối thành công tới %s @ %d baud", detected_port, self.baud)

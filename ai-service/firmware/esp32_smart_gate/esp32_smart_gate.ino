@@ -42,11 +42,13 @@ Servo servoOUT;
 //  Trạng thái & Biến quản lý mỗi làn
 // ══════════════════════════════════════════════════════════
 bool gateOpenIN        = false;
+int  servoAngleIN      = 0;
 bool lastIrStateIN     = false; // Dùng phát hiện cạnh sườn (vừa đưa tay vào)
 unsigned long openedAtIN   = 0;
 unsigned long lastTriggerIN = 0;
 
 bool gateOpenOUT       = false;
+int  servoAngleOUT     = 0;
 bool lastIrStateOUT    = false; // Dùng phát hiện cạnh sườn
 unsigned long openedAtOUT  = 0;
 unsigned long lastTriggerOUT = 0;
@@ -70,12 +72,31 @@ void beep(int times, int durationMs, int pauseMs) {
 }
 
 // ══════════════════════════════════════════════════════════
+//  Hàm tiện ích: Quay servo mượt từng bước nhỏ để chống sụt áp (Brownout Reset)
+// ══════════════════════════════════════════════════════════
+void moveServoSmooth(Servo &srv, int &currentAngle, int targetAngle, int stepDeg = 3, int stepDelayMs = 15) {
+  if (currentAngle == targetAngle) {
+    srv.write(targetAngle);
+    return;
+  }
+  int dir = (targetAngle > currentAngle) ? stepDeg : -stepDeg;
+  while ((dir > 0 && currentAngle < targetAngle) || (dir < 0 && currentAngle > targetAngle)) {
+    currentAngle += dir;
+    if ((dir > 0 && currentAngle > targetAngle) || (dir < 0 && currentAngle < targetAngle)) {
+      currentAngle = targetAngle;
+    }
+    srv.write(currentAngle);
+    delay(stepDelayMs);
+  }
+}
+
+// ══════════════════════════════════════════════════════════
 //  Làn Vào (IN) — Mở & Đóng
 // ══════════════════════════════════════════════════════════
 void openGateIN() {
   if (gateOpenIN) {
     openedAtIN = millis(); // Gia hạn thêm 30s và đảm bảo servo giữ đúng góc 90°
-    servoIN.write(90);
+    moveServoSmooth(servoIN, servoAngleIN, 90);
     Serial.println("STATUS:OPENED_IN");
     return;
   }
@@ -87,11 +108,12 @@ void openGateIN() {
   digitalWrite(ledRedIN, LOW);
   digitalWrite(ledGrnIN, HIGH);
 
-  // Còi 1 bíp ngắn
+  // Còi 1 bíp ngắn, chờ 50ms ổn định nguồn trước khi kéo servo
   beep(1, 150, 0);
+  delay(50);
 
-  // Servo quay 90° và giữ nguyên
-  servoIN.write(90);
+  // Servo quay mượt 0° -> 90° để tránh sụt áp reset ESP32
+  moveServoSmooth(servoIN, servoAngleIN, 90);
 
   Serial.println("STATUS:OPENED_IN");
 }
@@ -101,8 +123,8 @@ void closeGateIN() {
 
   gateOpenIN = false;
 
-  // Servo về 0°
-  servoIN.write(0);
+  // Servo hạ mượt 90° -> 0°
+  moveServoSmooth(servoIN, servoAngleIN, 0);
 
   // Đèn: Đỏ sáng, Xanh tắt
   digitalWrite(ledGrnIN, LOW);
@@ -117,7 +139,7 @@ void closeGateIN() {
 void openGateOUT() {
   if (gateOpenOUT) {
     openedAtOUT = millis();
-    servoOUT.write(90);
+    moveServoSmooth(servoOUT, servoAngleOUT, 90);
     Serial.println("STATUS:OPENED_OUT");
     return;
   }
@@ -129,11 +151,12 @@ void openGateOUT() {
   digitalWrite(ledRedOUT, LOW);
   digitalWrite(ledGrnOUT, HIGH);
 
-  // Còi 1 bíp ngắn
+  // Còi 1 bíp ngắn, chờ 50ms ổn định nguồn trước khi kéo servo
   beep(1, 150, 0);
+  delay(50);
 
-  // Servo quay 90° và giữ nguyên
-  servoOUT.write(90);
+  // Servo quay mượt 0° -> 90°
+  moveServoSmooth(servoOUT, servoAngleOUT, 90);
 
   Serial.println("STATUS:OPENED_OUT");
 }
@@ -143,8 +166,8 @@ void closeGateOUT() {
 
   gateOpenOUT = false;
 
-  // Servo về 0°
-  servoOUT.write(0);
+  // Servo hạ mượt 90° -> 0°
+  moveServoSmooth(servoOUT, servoAngleOUT, 0);
 
   // Đèn: Đỏ sáng, Xanh tắt
   digitalWrite(ledGrnOUT, LOW);
