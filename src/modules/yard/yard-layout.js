@@ -110,6 +110,21 @@ async function getLayoutSnapshot() {
   const [rows] = await sequelize.transaction(async (transaction) => {
     await sequelize.query('SET LOCAL jit = off', { transaction });
     return sequelize.query(`
+    WITH active_tasks AS (
+      SELECT DISTINCT ON (loc_key) *
+        FROM (
+          SELECT t.*, upper(m[1]) || '|' || m[2]::int || '|' || m[3]::int || '|' || m[4]::int AS loc_key
+            FROM yard_tasks t,
+                 LATERAL regexp_match(trim(t."ToLocation"), '^(.+?)[.-]([0-9]+)[.-]([0-9]+)[.-]([0-9]+)$') AS m
+           WHERE (t."IsDeleted" IS NOT TRUE OR t."IsDeleted" IS NULL)
+             AND lower(t."Status") NOT IN ('gatedout','cancelled','canceled','completed')
+        ) x
+       ORDER BY loc_key, "CreatedAt" DESC
+    ), container_booking AS (
+      SELECT DISTINCT ON (bc.container_id) bc.container_id, b.booking_code, b.vehicle_plate, b.driver_name, b.carrier_id, b.status AS booking_status
+        FROM booking_containers bc JOIN bookings b ON b.id = bc.booking_id
+       ORDER BY bc.container_id, b.created_at DESC
+    )
     SELECT yb.id AS "blockId", yb.code AS block, yb.name AS "blockName",
       ys.id, ys.bay, ys.row_no AS row, ys.tier,
       COALESCE(
@@ -165,16 +180,10 @@ async function getLayoutSnapshot() {
       WHERE slot_id=ys.id AND is_current=true ORDER BY placed_at DESC LIMIT 1
     ) cp ON true
     LEFT JOIN containers c ON c.id=cp.container_id
-    LEFT JOIN LATERAL (
-      SELECT * FROM yard_tasks
-      WHERE ("IsDeleted" IS NOT TRUE OR "IsDeleted" IS NULL)
-        AND lower("Status") NOT IN ('gatedout','cancelled','canceled','completed')
-        AND ("ToLocation" = yb.code || '-' || LPAD(ys.bay::text, 2, '0') || '-' || LPAD(ys.row_no::text, 2, '0') || '-' || ys.tier::text
-          OR "ToLocation" = yb.code || '-' || ys.bay::text || '-' || ys.row_no::text || '-' || ys.tier::text
-          OR "ToLocation" = yb.code || '.' || LPAD(ys.bay::text, 2, '0') || '.' || LPAD(ys.row_no::text, 2, '0') || '.' || ys.tier::text
-          OR "ToLocation" = yb.code || '.' || ys.bay::text || '.' || ys.row_no::text || '.' || ys.tier::text)
-      ORDER BY "CreatedAt" DESC LIMIT 1
-    ) yt ON true
+    -- Lệnh bãi đang mở: chuẩn hóa vị trí đích một lần (KHỐI|bay|row|tier) rồi nối theo ô,
+    -- thay vì quét toàn bộ yard_tasks và ghép chuỗi cho từng ô (chậm ~2s với ~9.000 ô)
+    LEFT JOIN active_tasks yt
+      ON yt.loc_key = upper(yb.code) || '|' || ys.bay::int || '|' || ys.row_no::int || '|' || ys.tier::int
     LEFT JOIN LATERAL (
       SELECT 1 AS is_gated_out
       FROM yard_gate_out_requests ygr
@@ -184,13 +193,8 @@ async function getLayoutSnapshot() {
         AND NOT EXISTS (SELECT 1 FROM bookings bk2 WHERE bk2.booking_code = ygr.booking_code AND bk2.booking_type::text = 'dropoff')
       LIMIT 1
     ) gor ON true
-    LEFT JOIN LATERAL (
-      SELECT b.booking_code, b.vehicle_plate, b.driver_name, b.carrier_id, b.status AS booking_status
-      FROM bookings b
-      WHERE (b.id::text = ys.id::text 
-         OR (c.id IS NOT NULL AND EXISTS(SELECT 1 FROM booking_containers bc WHERE bc.booking_id=b.id AND bc.container_id=c.id)))
-      ORDER BY b.created_at DESC LIMIT 1
-    ) bk ON true
+    -- Booking mới nhất của container đang nằm ở ô (tính một lần cho mọi container)
+    LEFT JOIN container_booking bk ON bk.container_id = c.id
     LEFT JOIN carriers carr ON carr.id = bk.carrier_id
     WHERE yb.is_active=true
     ORDER BY yb.code,ys.bay,ys.row_no,ys.tier`, { transaction });
