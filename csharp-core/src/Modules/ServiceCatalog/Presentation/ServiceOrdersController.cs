@@ -119,4 +119,31 @@ public sealed class ServiceOrdersController(ServiceOrderService service) : Contr
     [RequestSizeLimit(32 * 1024)]
     public Task<IActionResult> Webhook(JsonObject input, CancellationToken ct)
         => Run(() => service.HandlePayOsWebhook(input, ct));
+
+    [HttpGet("{id:guid}/customs-review")]
+    public Task<IActionResult> CustomsReview(Guid id, CancellationToken ct)
+        => Run(() => service.GetCustomsReview(id, ct));
+
+    [HttpPost("{id:guid}/customs-review/scan")]
+    [RequestSizeLimit(12 * 1024 * 1024)]
+    public Task<IActionResult> ScanCustoms(Guid id, [FromBody] ServiceCustomsScanInput? input, CancellationToken ct)
+        => Run(() => service.ScanCustomsWithOcr(id, input, ct));
+
+    [HttpPost("{id:guid}/customs-review/approve")]
+    [Authorize(Roles = "Dispatcher,Administrator,Admin")]
+    [RequestSizeLimit(16 * 1024)]
+    public Task<IActionResult> ApproveCustoms(Guid id, [FromBody] ServiceCustomsApproveInput? input, CancellationToken ct)
+        => Run(() => service.ApproveCustomsVerification(id, input, ct));
+
+    [HttpPost("{id:guid}/customs-review/reject")]
+    [Authorize(Roles = "Dispatcher,Administrator,Admin")]
+    [RequestSizeLimit(16 * 1024)]
+    public Task<IActionResult> RejectCustoms(Guid id, [FromBody] ServiceCustomsRejectInput input, CancellationToken ct)
+        => Run(() => service.RejectCustomsVerification(id, input, ct));
+
+    [HttpPost("{id:guid}/customs-review/resubmit")]
+    [Authorize(Roles = "Transport Company,Carrier,Carrier Staff")]
+    [RequestSizeLimit(12 * 1024 * 1024)]
+    public Task<IActionResult> ResubmitCustoms(Guid id, [FromBody] ServiceCustomsResubmitInput input, CancellationToken ct)
+        => Run(() => service.ResubmitCustomsDocument(id, input, ct));
 }
