@@ -29,6 +29,9 @@ const registeredEquipment = `SELECT c.id AS "containerId",c.container_no AS "con
   ct.code AS "isoType",c.iso_size_type AS "isoSizeType",c.is_reefer AS "isReefer"
   FROM containers c JOIN container_types ct ON ct.id=c.container_type_id`;
 export interface RegisteredEquipment { containerId: string; containerNumber: string; isoType: string; isoSizeType: string | null; isReefer: boolean }
+// Trạng thái coi như không còn giữ container trên booking/vận đơn xuất (khớp CLOSED_BOOKING trong blImport.service.js)
+const EXPORT_CONTAINER_INACTIVE = "('Excluded', 'Rolled')";
+const EXPORT_BOOKING_CLOSED = "('Cancelled', 'Rejected', 'BlIssued')";
 export interface BusyContainerConflict { containerNumber: string; source: 'eport' | 'booking' | 'yard'; referenceCode: string; status: string; reason: string }
 
 export class ManifestRepository {
@@ -123,6 +126,7 @@ export class ManifestRepository {
     numbers: string[],
     direction?: string,
     runner: { query: typeof query } = { query },
+    ownBillNumbers: string[] = [],
   ): Promise<Map<string, BusyContainerConflict>> {
     const dir = String(direction || '').trim().toUpperCase();
     const conflicts = new Map<string, BusyContainerConflict>();
@@ -174,6 +178,27 @@ export class ManifestRepository {
     );
     const reserved = new Set([...reservedYsr, ...reservedPyr]);
 
+    // Chiều xuất: cùng điều kiện chặn khi phát hành vận đơn (blImport.attachContainers): container đang nằm trên
+    // booking/vận đơn xuất khác còn hiệu lực. Bỏ qua các vận đơn của chính bản khai đang lưu.
+    const exportBusy = new Map<string, string>();
+    if (dir === 'EXPORT') {
+      const own = ownBillNumbers.map(n => String(n || '').trim().toUpperCase()).filter(Boolean);
+      try {
+        const res = await runner.query(
+          `SELECT DISTINCT ON (UPPER(e.container_no)) UPPER(e.container_no) AS "containerNumber", b.booking_no AS "referenceCode"
+             FROM export_booking_containers e JOIN export_bookings b ON b.id = e.export_booking_id
+            WHERE UPPER(e.container_no) = ANY($1::text[])
+              AND e.status NOT IN ${EXPORT_CONTAINER_INACTIVE} AND b.status NOT IN ${EXPORT_BOOKING_CLOSED}
+              AND NOT (UPPER(COALESCE(b.booking_no, '')) = ANY($2::text[]) OR UPPER(COALESCE(b.bl_number, '')) = ANY($2::text[]))
+            ORDER BY UPPER(e.container_no), b.created_at DESC`,
+          [normalized, own],
+        );
+        for (const r of res.rows) exportBusy.set(String(r.containerNumber).toUpperCase(), String(r.referenceCode || ''));
+      } catch (err) {
+        if ((err as { code?: string }).code !== '42P01') throw err;
+      }
+    }
+
     for (const no of normalized) {
       if (inYard.has(no)) {
         conflicts.set(no, {
@@ -190,6 +215,14 @@ export class ManifestRepository {
           referenceCode: 'RESERVED',
           status: 'RESERVED',
           reason: `${no}: container đã được giữ vị trí bãi. Vận đơn ${label} chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
+        });
+      } else if (exportBusy.has(no)) {
+        conflicts.set(no, {
+          containerNumber: no,
+          source: 'booking',
+          referenceCode: exportBusy.get(no) || '',
+          status: 'EXPORT_BOOKED',
+          reason: `${no}: container đã thuộc vận đơn xuất khác còn hiệu lực (${exportBusy.get(no)}).`,
         });
       }
     }
@@ -218,8 +251,13 @@ export class ManifestRepository {
       OR EXISTS (SELECT 1 FROM persistent_yard_reservations pyr WHERE UPPER(pyr.container_no) = UPPER(c.container_no) AND LOWER(COALESCE(pyr.status, '')) = 'reserved')
     )`;
     // Chiều nhập và chiều xuất cùng quy tắc: container chưa nằm trong bãi và chưa giữ vị trí
+    const exportBusyExpr = `EXISTS (
+      SELECT 1 FROM export_booking_containers e JOIN export_bookings b ON b.id = e.export_booking_id
+       WHERE UPPER(e.container_no) = UPPER(c.container_no)
+         AND e.status NOT IN ${EXPORT_CONTAINER_INACTIVE} AND b.status NOT IN ${EXPORT_BOOKING_CLOSED}
+    )`;
     const directionClause = dir === 'IMPORT' || dir === 'EXPORT'
-      ? `AND NOT ${inYardExpr} AND NOT ${reservedExpr}`
+      ? `AND NOT ${inYardExpr} AND NOT ${reservedExpr}${dir === 'EXPORT' ? ` AND NOT ${exportBusyExpr}` : ''}`
       : '';
 
     try {
@@ -299,7 +337,7 @@ export class ManifestRepository {
       if (missing.length) throw new ValidationError(`Container không tồn tại trong hệ thống: ${missing.join(', ')}. Vui lòng khai báo container trước.`);
       const busy = await this.findBusyContainers(numbers, client);
       if (busy.size) throw new ConflictError([...busy.values()].map(item => item.reason).join('\n'));
-      const dirConflicts = await this.findDirectionConflicts(numbers, input.direction, client);
+      const dirConflicts = await this.findDirectionConflicts(numbers, input.direction, client, input.bills.map(b => b.blNumber));
       if (dirConflicts.size) throw new ConflictError([...dirConflicts.values()].map(item => item.reason).join('\n'));
       input = { ...input, bills: input.bills.map(b => ({ ...b, containers: b.containers.map(c => ({ ...c, ...byNumber.get(c.containerNumber)! })) })) };
       const existing = await client.query('SELECT * FROM shipping_manifests WHERE owner_id=$1 AND request_key=$2 FOR UPDATE', [owner, input.requestKey]);
