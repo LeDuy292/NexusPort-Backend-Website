@@ -11,7 +11,7 @@ export interface DriverRouteRow {
   instructionId: string | null; fromGate: string | null; routeDetail: string | null; mapData: unknown | null;
   operationId?: string | null; taskCode?: string | null; operationType?: string | null;
   operationStatus?: string | null; targetLocation?: string | null;
-  destinationSource?: 'operation' | 'reservation' | 'container_position' | 'reservation_record' | 'demo_admission';
+  destinationSource?: 'operation' | 'reservation' | 'container_position' | 'reservation_record' | 'booking' | 'demo_admission';
   reservationBlock?: string | null; reservationBay?: number | null; reservationRow?: number | null; reservationTier?: number | null; slotStatus?: string | null;
   driverId?: string; driverName?: string; truckPlate?: string; bookingCode?: string; bookingType?: string; bookingStatus?: string;
   gateInAt?: string; gateOutAt?: string | null; containerConfirmedAt?: string | null;
@@ -39,10 +39,12 @@ export const driverRouteQuery = `
  op."Id" AS "operationId",op."TaskCode" AS "taskCode",op."OperationType" AS "operationType",op."Status" AS "operationStatus",
  COALESCE(NULLIF(btrim(op."ToLocation"),''),CASE WHEN dest.slot_id IS NOT NULL THEN concat_ws('.',dest.block_code,dest.bay,dest.row_no,dest.tier) END,
    pres.block_code,
+   booking_slot.code,
    CASE WHEN ri.map_data->>'source'='demo_admission' THEN ri.map_data->>'handoverLocation' END) AS "targetLocation",
  pres.block_code AS "reservationBlock",pres.bay AS "reservationBay",pres.row_no AS "reservationRow",pres.tier AS "reservationTier",
  CASE WHEN NULLIF(btrim(op."ToLocation"),'') IS NOT NULL THEN 'operation' WHEN dest.reserved THEN 'reservation'
    WHEN dest.slot_id IS NOT NULL THEN 'container_position' WHEN pres.block_code IS NOT NULL THEN 'reservation_record'
+   WHEN booking_slot.code IS NOT NULL THEN 'booking'
    WHEN ri.map_data->>'source'='demo_admission' THEN 'demo_admission' END AS "destinationSource",
  ri.id AS "instructionId",ri.from_gate AS "fromGate",ri.route_detail AS "routeDetail",ri.map_data AS "mapData",
  au.confirmed_at AS "containerConfirmedAt",COALESCE(ev.occurred_at,gor.released_at) AS "yardCompletedAt",
@@ -99,6 +101,11 @@ export const driverRouteQuery = `
    WHERE upper(r.container_no)=upper(c.container_no) AND r.status IN ('reserved','occupied')
    AND dest.slot_id IS NULL AND NULLIF(btrim(op."ToLocation"),'') IS NULL
    ORDER BY r.updated_at DESC LIMIT 1) pres ON true
+ -- Ô bãi điều độ ghi trên booking (hiển thị là "Vị trí bãi" ở bảng điều phối). Dùng khi lệnh bãi chưa gắn tài xế
+ -- và không có giữ chỗ, để xe vẫn được dẫn đến đúng ô thay vì điểm giao nhận mẫu.
+ LEFT JOIN LATERAL (SELECT upper(btrim(b.description)) AS code
+   WHERE dest.slot_id IS NULL AND NULLIF(btrim(op."ToLocation"),'') IS NULL AND pres.block_code IS NULL
+   AND btrim(b.description) ~* '^[a-z][0-9]{2}[._-][0-9]+[._-][0-9]+[._-][0-9]+$') booking_slot ON true
  LEFT JOIN LATERAL (SELECT dri.* FROM driver_route_instructions dri WHERE dri.booking_id=b.id
    AND (dri.driver_id IS NULL OR dri.driver_id=gt.driver_id)
    AND (dri.map_data->>'containerId'=c.id::text OR (dri.map_data IS NULL AND dri.to_block_id=dest.block_id))
