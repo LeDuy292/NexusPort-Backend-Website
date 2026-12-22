@@ -464,7 +464,8 @@ class GateOutDeliveryService {
       reason: yardReadyReason,
     };
 
-    // ── Phí đảo container & Phí hư hỏng container (chiều xuất): phải thanh toán đủ trước khi ra cổng ──
+    // ── Phí đảo container, phí hư hỏng và phí điện cont lạnh: phải thanh toán đủ trước khi ra cổng ──
+    await require('./yard-shifting-charges').syncPowerCharges(targetCont).catch(() => 0);
     const unpaidCharges = await require('./yard-shifting-charges').unpaidForContainer(targetCont);
     if (unpaidCharges.shiftingCount > 0) {
       const text = `Còn ${unpaidCharges.shiftingCount} khoản phí đảo container chưa thanh toán (${unpaidCharges.shiftingAmount.toLocaleString('vi-VN')} đ). Transport Company cần thanh toán đủ trước khi ra cổng.`;
@@ -488,6 +489,14 @@ class GateOutDeliveryService {
       failureReasons.push(`[Phí hư hỏng container]: ${dmgText}`);
     } else {
       checks.damageFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí hư hỏng container chưa thanh toán.' };
+    }
+
+    if (unpaidCharges.powerCount > 0) {
+      const powerText = `Còn ${unpaidCharges.powerCount} khoản phí điện container lạnh (cấp điện quá hạn lưu bãi) chưa thanh toán (${unpaidCharges.powerAmount.toLocaleString('vi-VN')} đ). Công ty vận tải cần thanh toán đủ trước khi ra cổng.`;
+      checks.powerFeeValid = { pass: false, status: 'UNPAID', reason: powerText, amount: unpaidCharges.powerAmount, count: unpaidCharges.powerCount, codes: unpaidCharges.powerCodes, reasons: unpaidCharges.powerReasons };
+      failureReasons.push(`[Phí điện container lạnh]: ${powerText}`);
+    } else {
+      checks.powerFeeValid = { pass: true, status: 'PAID', reason: 'Không có phí điện container lạnh chưa thanh toán.' };
     }
 
     const eligible = failureReasons.length === 0;
@@ -558,6 +567,19 @@ class GateOutDeliveryService {
     }
 
     await assertDriverHandedOver(yardReq.container_id, yardReq.booking_code);
+    // Container lạnh: phải rút điện và thanh toán phí điện (nếu cấp điện quá hạn lưu bãi) trước khi phát hành e-EIR
+    await require('./reefer-power-guard').assertReeferUnplugged(yardReq.container_id);
+    {
+      const charges = require('./yard-shifting-charges');
+      await charges.syncPowerCharges(yardReq.container_id).catch(() => 0);
+      const unpaid = await charges.unpaidForContainer(yardReq.container_id);
+      if (unpaid.powerCount > 0) {
+        const err = new Error(`Container lạnh ${yardReq.container_id} còn ${unpaid.powerCount} khoản phí điện (cấp điện quá hạn lưu bãi) chưa thanh toán: ${unpaid.powerAmount.toLocaleString('vi-VN')} đ. Công ty vận tải cần thanh toán trước khi phát hành phiếu e-EIR.`);
+        err.statusCode = 409;
+        err.code = 'REEFER_POWER_FEE_UNPAID';
+        throw err;
+      }
+    }
 
     // Khóa bất biến: Không cho phép chỉnh sửa hoặc cấp lại phiếu e-EIR khi đã phát hành/in
     if (yardReq.flow_step >= 4 || yardReq.status === 'READY_FOR_GATE_OUT' || yardReq.status === 'COMPLETED') {
