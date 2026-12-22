@@ -465,6 +465,9 @@ async function syncPayment(user, id) {
 async function unpaidForContainer(containerNo) {
   try {
     await ensureTable();
+    // Lấy hàng về (cont rớt tàu): khi xe đến lấy, tính bù phí lưu bãi đến hiện tại trước khi đối chiếu khoản chưa trả.
+    await sequelize.query('SELECT export_takeback_topup(:no)', { replacements: { no: String(containerNo || '').trim().toUpperCase() } })
+      .catch((err) => { if (!/export_takeback_topup/.test(err.message)) console.warn('[ShiftingCharge] Tính bù phí lấy hàng về lỗi:', err.message); });
     const rows = await sequelize.query(
       `SELECT code, source_key, amount, reason FROM yard_shifting_charges WHERE UPPER(container_no) = :no AND status = 'UNPAID'`,
       { replacements: { no: String(containerNo || '').trim().toUpperCase() }, type: QueryTypes.SELECT });
