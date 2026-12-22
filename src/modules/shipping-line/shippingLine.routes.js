@@ -32,11 +32,9 @@ router.get('/dashboard', authenticate, authorize(ROLES.SHIPPING_LINE, ROLES.ADMI
 }));
 
 // 2. Vessels & Voyages
-// Cont đã xếp lên tàu (chiều xuất) và cont đã dỡ hạ bãi (chiều nhập) của hãng đang đăng nhập — chỉ đọc
+// Chuyến tàu của hãng kèm cont đã/chưa xếp lên tàu (chiều xuất) và đã/chưa dỡ hạ bãi (chiều nhập) — chỉ đọc
 router.get('/container-movements', authenticate, authorize(ROLES.SHIPPING_LINE, ROLES.ADMINISTRATOR), asyncHandler(async (req, res) => {
-  const data = await require('./shippingLine.containerMovements').getContainerMovements(req.user, {
-    search: req.query.search, limit: req.query.limit,
-  });
+  const data = await require('./shippingLine.containerMovements').getContainerMovements(req.user);
   res.json({ success: true, data });
 }));
 
