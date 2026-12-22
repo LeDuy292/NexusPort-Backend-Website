@@ -5,6 +5,19 @@ const terminalPlan = require("../../../node-core/src/shared/yard/tien-sa-plan.js
 
 // Codes are matched exactly. A numbered physical block is not silently treated as
 // a bay of another block; missing reference positions remain unconfigured.
+function deduplicatePhysicalSlots(snapshot) {
+  const physical = new Map(snapshot.slots.filter(s => s.physicalPositionId && s.containerNumber)
+    .map(s => [String(s.containerNumber).trim().toUpperCase(), s.id]));
+  snapshot.slots = snapshot.slots.map(s => {
+    const key = String(s.containerNumber || s.reservedContainerNumber || '').trim().toUpperCase();
+    if (!s.physicalPositionId && physical.has(key) && physical.get(key) !== s.id) {
+      return {...s,status:'empty',containerId:null,containerNumber:null,reservedContainerNumber:null,bookingCode:null,vehiclePlate:null,driverName:null};
+    }
+    return s;
+  });
+  return snapshot;
+}
+
 function positionKey(slot) {
   return `${slot.block}:${Number(slot.bay)}:${Number(slot.row)}`;
 }
@@ -30,9 +43,9 @@ function buildLayoutSnapshot(rows, generatedAt = new Date().toISOString()) {
     const isOccupiedOrReserved = !isGatedOut && (row.status === 'occupied' || row.status === 'reserved' || row.status === 'in_yard');
     const containerNumber = isOccupiedOrReserved ? (row.containerNumber || row.reservedContainerNumber || null) : null;
     const containerId = (isOccupiedOrReserved && containerNumber)
-      ? (row.containerId || `res-${row.id}`)
+      ? (row.containerId || null)
       : null;
-    const finalStatus = isGatedOut ? 'empty' : (isOccupiedOrReserved ? row.status : 'empty');
+    const finalStatus = isGatedOut ? 'empty' : (row.status === 'maintenance' ? 'maintenance' : (row.status === 'reserved' || (isOccupiedOrReserved && containerNumber) ? row.status : 'empty'));
 
     slots.push({
       id: row.id,
@@ -44,6 +57,7 @@ function buildLayoutSnapshot(rows, generatedAt = new Date().toISOString()) {
       status: finalStatus,
       containerId: containerId,
       containerNumber: containerNumber,
+      physicalPositionId: row.physicalPositionId || null,
       moduleStart: row.moduleStart == null ? null : Number(row.moduleStart),
       moduleSpan: row.moduleSpan == null ? null : Number(row.moduleSpan),
       containerLengthFt:
@@ -107,7 +121,7 @@ async function getLayoutSnapshot() {
       ) AS status,
       ys.module_start AS "moduleStart",ys.module_span AS "moduleSpan",ys.container_length_ft AS "containerLengthFt",
       ys.has_reefer_plug AS "hasReeferPlug",
-      cp.container_id AS "containerId",
+      cp.container_id AS "containerId", cp.position_id AS "physicalPositionId",
       COALESCE(
         c.container_no,
         yt."ContainerNo",
@@ -147,14 +161,14 @@ async function getLayoutSnapshot() {
       ORDER BY r.reserved_from DESC LIMIT 1
     ) ysr ON true
     LEFT JOIN LATERAL (
-      SELECT container_id FROM container_positions
+      SELECT container_id,id AS position_id FROM container_positions
       WHERE slot_id=ys.id AND is_current=true ORDER BY placed_at DESC LIMIT 1
     ) cp ON true
     LEFT JOIN containers c ON c.id=cp.container_id
     LEFT JOIN LATERAL (
       SELECT * FROM yard_tasks
       WHERE ("IsDeleted" IS NOT TRUE OR "IsDeleted" IS NULL)
-        AND ("Status" NOT IN ('GatedOut', 'Cancelled'))
+        AND lower("Status") NOT IN ('gatedout','cancelled','canceled','completed')
         AND ("ToLocation" = yb.code || '-' || LPAD(ys.bay::text, 2, '0') || '-' || LPAD(ys.row_no::text, 2, '0') || '-' || ys.tier::text
           OR "ToLocation" = yb.code || '-' || ys.bay::text || '-' || ys.row_no::text || '-' || ys.tier::text
           OR "ToLocation" = yb.code || '.' || LPAD(ys.bay::text, 2, '0') || '.' || LPAD(ys.row_no::text, 2, '0') || '.' || ys.tier::text
@@ -240,7 +254,7 @@ async function getLayoutSnapshot() {
     console.warn('[YardLayout] persistent_yard_reservations merge warning:', err.message);
   }
 
-  return snapshot;
+  return deduplicatePhysicalSlots(snapshot);
 }
 
 // Snapshot khá nặng (nhiều LATERAL JOIN trên DB từ xa) nên các màn hình chỉ đọc dùng bản cache ngắn hạn,
@@ -282,6 +296,7 @@ function blockDirectory(snapshot) {
 module.exports = {
   referenceLayout,
   buildLayoutSnapshot,
+  deduplicatePhysicalSlots,
   getLayoutSnapshot,
   getLayoutSnapshotCached,
   invalidateLayoutSnapshotCache,

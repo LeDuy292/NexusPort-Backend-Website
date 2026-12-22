@@ -30,19 +30,23 @@ function manifestContainers(manifest: Document): Document[] {
     : manifest.containers || manifest.records || [];
   return rows.filter((c: Document) => c.containerNumber || c.containerNo);
 }
-export function readiness(c: Document, arrived: boolean, departed: boolean): string | null {
-  if (departed) return 'Tàu đã rời cảng';
-  if (['Loaded','Excluded','Rolled'].includes(c.status)) return c.status === 'Loaded' ? 'Đã lên tàu' : 'Không xếp chuyến này';
-  if (!c.id || !c.export_booking_id) return 'Chưa có hồ sơ xuất chính thức';
-  if (!c.active || ['Cancelled','Rejected','BlIssued'].includes(c.booking_status)) return 'Hồ sơ không còn cho phép xếp';
-  if (c.status !== 'GateIn' || !c.gate_in_at) return 'Chưa ghi nhận Gate In thực tế';
-  if (c.port_status !== 'Accepted') return 'Chưa được cảng chấp nhận';
-  if (!c.customs_cleared) return 'Chưa thông quan';
-  if (!(Number(c.vgm_kg) > 0) || !c.seal_number) return 'Thiếu VGM hoặc số seal';
-  if (!c.visit_id || !c.position_id || c.visit_status !== 'active' || c.physical_status !== 'in_yard') return 'Chưa hạ bãi đúng lượt tiếp nhận';
-  if (!arrived) return 'Chưa xác nhận tàu cập cảng';
-  return null;
+export function readinessReasons(c: Document, arrived: boolean, departed: boolean): string[] {
+  if (departed) return ['Tàu đã rời cảng'];
+  if (['Loaded','Excluded','Rolled'].includes(c.status)) return [c.status === 'Loaded' ? 'Đã lên tàu' : 'Không xếp chuyến này'];
+  if (!c.id || !c.export_booking_id) return ['Chưa có hồ sơ xuất chính thức'];
+  if (!c.active || ['Cancelled','Rejected','BlIssued'].includes(c.booking_status)) return ['Hồ sơ không còn cho phép xếp'];
+  const reasons: string[] = [];
+  if (c.status !== 'GateIn' || !c.gate_in_at) reasons.push(c.physical_status === 'in_yard'
+    ? 'Container đang trong bãi nhưng chưa đồng bộ lượt tiếp nhận với hồ sơ xuất chuyến này'
+    : 'Chưa ghi nhận Gate In cho hồ sơ xuất chuyến này');
+  if (c.port_status !== 'Accepted') reasons.push('Chưa được cảng chấp nhận');
+  if (!c.customs_cleared) reasons.push('Chưa thông quan');
+  if (!(Number(c.vgm_kg) > 0) || !c.seal_number) reasons.push('Thiếu VGM hoặc số seal');
+  if (!c.visit_id || !c.position_id || c.visit_status !== 'active' || c.physical_status !== 'in_yard') reasons.push('Chưa hạ bãi đúng lượt tiếp nhận');
+  if (!arrived) reasons.push('Chưa xác nhận tàu cập cảng');
+  return reasons;
 }
+export const readiness = (c: Document, arrived: boolean, departed: boolean): string | null => readinessReasons(c, arrived, departed)[0] || null;
 export function buildCalls(data: Snapshot): Document[] {
   const groups = new Map<string, Document>();
   const candidates = new Map<string, string[]>();
@@ -96,8 +100,14 @@ export function buildCalls(data: Snapshot): Document[] {
     const departed = !!call.departedAt || ['DEPARTED','COMPLETED'].includes(call.sourceStatus);
     const arrived = !!call.arrivedAt || departed || ['BERTHED','OPERATING'].includes(call.sourceStatus);
     call.arrived = arrived; call.departed = departed;
-    call.exports = call.exports.map((c: Document) => ({ ...c, blockedReason: readiness(c, arrived, departed),
-      loadingStatus: c.status === 'Loaded' ? (departed ? 'DEPARTED' : 'LOADED') : ['Excluded','Rolled'].includes(c.status) ? 'EXCLUDED' : readiness(c, arrived, departed) ? 'BLOCKED' : 'READY' }));
+    call.loadingAllowed = arrived && importsComplete(call);
+    call.exports = call.exports.map((c: Document) => {
+      const reasons = readinessReasons(c, arrived, departed);
+      if (!departed && !['Loaded','Excluded','Rolled'].includes(c.status) && arrived && !importsComplete(call))
+        reasons.unshift('Cần hoàn tất dỡ toàn bộ container nhập trước khi xếp hàng xuất');
+      return { ...c, blockedReasons: reasons, blockedReason: reasons[0] || null,
+        loadingStatus: c.status === 'Loaded' ? (departed ? 'DEPARTED' : 'LOADED') : ['Excluded','Rolled'].includes(c.status) ? 'EXCLUDED' : reasons.length ? 'BLOCKED' : 'READY' };
+    });
     call.counts = { imports: call.imports.length, inYard: call.imports.filter((c: Document) => ['IN_YARD','GATED_OUT','DELIVERED'].includes(c.dischargeStatus)).length,
       allocated: call.imports.filter((c: Document) => c.reservedSlot || c.yardSlot || c.allocatedSlot).length,
       exports: call.exports.length, loaded: call.exports.filter((c: Document) => c.status === 'Loaded').length,
@@ -115,14 +125,18 @@ export function overview(calls: Document[], date: string) {
     return plannedDay === date || actualDay === date ||
       (!c.departed && ((startedDay && startedDay <= date) || (c.arrived && !startedDay)));
   };
-  const arrivals = calls.filter(c => onBoard(c, c.eta || c.etd, c.arrivedAt));
+  const arrivalActivity = calls.filter(c => onBoard(c, c.eta || c.etd, c.arrivedAt));
+  const departureActivity = calls.filter(c => onBoard(c, c.etd || c.eta || c.arrivedAt, c.departedAt));
+  // Keep the completed arrival step available for calls departing on this day,
+  // even when their actual arrival was on an earlier day. The UI filters active
+  // work separately; history must not disappear as a call advances.
+  const arrivals = calls.filter(c => arrivalActivity.includes(c) || (c.arrived && departureActivity.includes(c)));
   const departures = calls.filter(c => {
-    // An import-only call still needs an explicit departure after discharge.
-    if (c.counts.imports > 0 && c.counts.exports === 0 && !c.departed && !(c.arrived && importsComplete(c))) return false;
+    if (!c.departed && (!c.arrived || !importsComplete(c))) return false;
     return onBoard(c, c.etd || c.eta || c.arrivedAt, c.departedAt);
   });
   const sum = (list: Document[], field: string) => list.reduce((n, c) => n + c.counts[field], 0);
   return { date, berths: berthAvailability(calls), arrivals, departures, unscheduled: calls.filter(c => !c.eta && !c.etd && !c.arrived && !c.departed),
-    totals: { arrivals: arrivals.length, arrived: arrivals.filter(c => c.arrived).length, departures: departures.length, departed: departures.filter(c => c.departed).length,
-      imports: sum(arrivals, 'imports'), inYard: sum(arrivals, 'inYard'), allocated: sum(arrivals, 'allocated'), exports: sum(departures, 'exports'), loaded: sum(departures, 'loaded'), excluded: sum(departures, 'excluded') } };
+    totals: { arrivals: arrivalActivity.length, arrived: arrivalActivity.filter(c => c.arrived).length, departures: departureActivity.length, departed: departureActivity.filter(c => c.departed).length,
+      imports: sum(arrivalActivity, 'imports'), inYard: sum(arrivalActivity, 'inYard'), allocated: sum(arrivalActivity, 'allocated'), exports: sum(departureActivity, 'exports'), loaded: sum(departureActivity, 'loaded'), excluded: sum(departureActivity, 'excluded') } };
 }
