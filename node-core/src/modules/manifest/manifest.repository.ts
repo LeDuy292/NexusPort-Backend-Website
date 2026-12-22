@@ -156,22 +156,8 @@ export class ManifestRepository {
     );
     const inYard = new Set([...inYardPos, ...inYardPyr]);
 
-    if (dir === 'IMPORT') {
-      for (const no of normalized) {
-        if (!inYard.has(no)) {
-          conflicts.set(no, {
-            containerNumber: no,
-            source: 'yard',
-            referenceCode: 'NOT_IN_YARD',
-            status: 'NOT_IN_YARD',
-            reason: `${no}: container chưa nằm trong bãi. Vận đơn chiều nhập chỉ được chọn container đã nằm trong bãi.`,
-          });
-        }
-      }
-      return conflicts;
-    }
-
-    // dir === 'EXPORT': chỉ lấy container CHƯA nằm trong bãi và CHƯA giữ vị trí
+    // Cả chiều nhập và chiều xuất: chỉ lấy container CHƯA nằm trong bãi và CHƯA giữ vị trí
+    const label = dir === 'IMPORT' ? 'chiều nhập' : 'chiều xuất';
     const reservedYsr = await safeSet(
       `SELECT DISTINCT UPPER(c.container_no) AS "containerNumber"
        FROM yard_slot_reservations r
@@ -195,7 +181,7 @@ export class ManifestRepository {
           source: 'yard',
           referenceCode: 'IN_YARD',
           status: 'IN_YARD',
-          reason: `${no}: container đang nằm trong bãi. Vận đơn chiều xuất chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
+          reason: `${no}: container đang nằm trong bãi. Vận đơn ${label} chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
         });
       } else if (reserved.has(no)) {
         conflicts.set(no, {
@@ -203,7 +189,7 @@ export class ManifestRepository {
           source: 'yard',
           referenceCode: 'RESERVED',
           status: 'RESERVED',
-          reason: `${no}: container đã được giữ vị trí bãi. Vận đơn chiều xuất chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
+          reason: `${no}: container đã được giữ vị trí bãi. Vận đơn ${label} chỉ được chọn container chưa nằm trong bãi và chưa giữ vị trí.`,
         });
       }
     }
@@ -231,11 +217,10 @@ export class ManifestRepository {
       EXISTS (SELECT 1 FROM yard_slot_reservations r WHERE r.container_id = c.id AND r.reserved_to IS NULL)
       OR EXISTS (SELECT 1 FROM persistent_yard_reservations pyr WHERE UPPER(pyr.container_no) = UPPER(c.container_no) AND LOWER(COALESCE(pyr.status, '')) = 'reserved')
     )`;
-    const directionClause = dir === 'IMPORT'
-      ? `AND ${inYardExpr}`
-      : dir === 'EXPORT'
-        ? `AND NOT ${inYardExpr} AND NOT ${reservedExpr}`
-        : '';
+    // Chiều nhập và chiều xuất cùng quy tắc: container chưa nằm trong bãi và chưa giữ vị trí
+    const directionClause = dir === 'IMPORT' || dir === 'EXPORT'
+      ? `AND NOT ${inYardExpr} AND NOT ${reservedExpr}`
+      : '';
 
     try {
       return (await query(
