@@ -15,3 +15,15 @@ test('a quarantined manifest appointment is not retried through direct ePort fal
  try{await syncManifestGateBookings();expect(sequelize.transaction).not.toHaveBeenCalled();expect(sequelize.query.mock.calls.every(([sql])=>!/^\s*(INSERT|UPDATE|DELETE)/i.test(sql))).toBe(true)}
  finally{process.env.NODE_ENV=original}
 });
+
+test('completed voyages never recreate gate bookings or retry the exact ePort trip',async()=>{
+ const original=process.env.NODE_ENV;process.env.NODE_ENV='development';
+ sequelize.query.mockClear();sequelize.transaction.mockClear();
+ sequelize.query.mockImplementation(async sql=>{
+  if(sql.includes("payload->'generatedBookings'"))return [{voyageCompleted:true,bookings:[{id:'BK-HISTORICAL',containerId:'EGHU5202028',direction:'IMPORT',cargoDeclarationId:'BL-HIST'}]}];
+  if(sql.includes('eport_service_registrations'))return [{id:'history-order',draftId:'history-draft',orderStatus:'APPROVED',snapshot:{content:{flow:'IMPORT',delivery:{trips:[{containerNumber:'EGHU5202028',driverName:'Driver',truckPlate:'TEST-002'}]}},containers:[{containerNumber:'EGHU5202028',blNumber:'BL-HIST'}]}}];
+  return [];
+ });
+ try{await syncManifestGateBookings();expect(sequelize.transaction).not.toHaveBeenCalled();expect(sequelize.query.mock.calls.every(([sql])=>!/^\s*(INSERT|UPDATE|DELETE)/i.test(sql))).toBe(true);}
+ finally{process.env.NODE_ENV=original;}
+});

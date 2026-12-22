@@ -104,6 +104,58 @@ Times use local UI time and UTC API values; booking creation remains Pending.
 
 ## Migration and deployment
 
+Migrations 20261222_099, 20261222_100 and 20261222_101 support an explicit,
+audited demo-yard reset. `yard_demo_container_policy` separates retired equipment
+from E04/F01 density-only stock. These identities remain available in history but
+are excluded from new manifest selections and cannot receive operational bookings
+or restore yard occupancy. Freshly registered equipment is unrestricted. Legacy
+replay cannot reopen retired bookings, trips or service orders. The migrations do
+not perform a reset automatically and do not seed sample data. The authorized
+reset retains immutable EIRs and verifies all protected E04/F01 master, visit,
+position and slot data byte-for-byte before committing.
+
+
+Migrations `20261222_097_pickup_location_truth.sql` and
+`20261222_098_import_plan_location.sql` make the exact active pickup visit and
+`container_positions` authoritative for pickup requests, live trips and import
+manifest location projections. Unbooked import planning may use existing-yard
+inventory only with one current position and one active visit; an existing booking
+never falls back to another stay. Original manifest allocation is kept separately
+as plannedYardSlot/plannedAutoYardSlot. Issued EIRs and completed requests retain
+history. Completed yard tasks no longer establish live map occupancy. Request
+creation, reservation writes and EIR issuance resolve live pickup coordinates.
+
+
+`20261222_096_export_projection_lifecycle.sql` also handles tasks inserted as
+Completed, yard-inspection EIRs issued from drafts, and customs decisions deferred
+until the source export booking becomes eligible. Eligibility triggers run only
+when business status or port acceptance changes, avoiding recursion on version
+updates. `tests/export-auto-lifecycle.integration.test.js` covers both customs/
+yard ordering, both receipt/task ordering, deferred acceptance, and one order with
+multiple linked containers. Fixtures are connection-local and rolled back.
+
+
+`20261222_095_export_receipt_projections.sql` projects a completed Unload task and
+its exact issued yard-inspection EIR into actual inventory, regardless of their
+arrival order. The existing exact visit, approved slot and occupancy checks still
+apply. It also projects an explicit ePort Dispatcher/Admin customs decision from
+the linked registration into the source export container. OCR alone cannot clear
+cargo. `export_customs_verification_links` retains decision provenance; rejection
+revokes clearance previously projected by this workflow. Replays add no duplicate
+customs events. Existing receipts are reconciled explicitly, not backfilled.
+
+
+`20261222_094_automatic_export_intake.sql` retains the exact source export booking,
+ePort registration and yard visit in `export_transport_links`. Manifest/ePort sync
+reuses that transport booking. A completed physical Gate In automatically records
+the receipt in the source export occurrence even when the two immutable cargo
+declarations have different IDs. It never grants customs clearance. At dropoff
+completion, the issued yard inspection for the same booking, visit and approved
+slot publishes the actual `container_positions` row in the same transaction.
+Reservations alone remain planned locations. Existing receipts can be repaired
+using these same idempotent functions after checking their exact sources; no
+automatic historical data backfill is included in the migration.
+
 When a Tiên Sa drawing/road graph changes while block geometry stays the same,
 run `node database/scripts/sync-current-yard-plan.cjs` to inspect the upgrade,
 then run it with `--apply` to synchronize the active map and block layout versions.

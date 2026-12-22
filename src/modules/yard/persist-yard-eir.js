@@ -28,6 +28,12 @@ async function persistYardEir(request,input,{sequelize,verifyEdo}) {
   if(plate(input.truck)!==plate(source.plate))throw fail('Biển số kiểm tra không khớp xe của booking.');
   let edo=null;
   if(source.kind!=='dropoff'){
+   const positions=await sequelize.query('SELECT * FROM pickup_actual_position(:booking,:number)',
+    {replacements:{booking:request.booking_code,number:request.container_id},type:'SELECT',transaction});
+   if(positions.length!==1)throw fail('Chưa xác định duy nhất vị trí thực tế của đúng lượt Pickup để phát hành EIR.');
+   const actual=positions[0];
+   request.yard_slot=actual.location;request.yard_block=actual.block;
+   request.yard_bay=String(actual.bay).padStart(2,'0');request.yard_row=String(actual.row_no).padStart(2,'0');request.yard_tier=String(actual.tier);
    const verified=await verifyEdo(request.container_id,{transaction,bookingId:source.booking_id});
    if(!verified?.canGateOut)throw fail(verified?.reason||'e-D/O chưa cho phép giao container.');
    edo=verified.edo;
