@@ -5,6 +5,9 @@
  *  - Chiều nhập (pickup, xe lấy cont): ô hiện tại của container.
  *  - Chiều xuất (dropoff, xe hạ cont): ô đã giữ chỗ cho container.
  * Nguồn "xe trong cảng" là vehicle_dwell_visits chưa có exited_at. Dữ liệu nhỏ, dùng để vẽ chấm xe trên sơ đồ bãi.
+ * stage = 'DONE' khi xe đã làm xong ở bãi và đang chờ ra cổng: xe lấy cont đã được nâng cont lên xe
+ * (yêu cầu giao cont hoàn tất, cont không còn ở ô nào) hoặc xe hạ cont đã hạ xong cont vào ô sau giờ xe vào cổng.
+ * Khi đó không trả vị trí ô vì xe không còn đứng ở ô đó.
  */
 
 const { QueryTypes } = require('sequelize');
@@ -18,7 +21,18 @@ async function getTrucksInYard() {
            v.vehicle_plate AS "vehiclePlate", v.entered_at AS "enteredAt",
            b.booking_code AS "bookingCode", lower(b.booking_type::text) AS "bookingType",
            b.driver_name AS "driverName", c.container_no AS "containerNo",
-           pos.block, pos.bay, pos.row, pos.tier
+           pos.block, pos.bay, pos.row, pos.tier,
+           CASE
+             WHEN lower(b.booking_type::text) = 'dropoff'
+                  AND EXISTS (SELECT 1 FROM container_positions cp
+                               WHERE cp.container_id = c.id AND cp.is_current AND cp.placed_at >= v.entered_at) THEN 'DONE'
+             WHEN lower(b.booking_type::text) <> 'dropoff' AND c.id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM container_positions cp WHERE cp.container_id = c.id AND cp.is_current)
+                  AND EXISTS (SELECT 1 FROM yard_gate_out_requests g
+                               WHERE g.booking_code = b.booking_code
+                                 AND (g.status = 'COMPLETED' OR g.flow_step >= 5)) THEN 'DONE'
+             ELSE 'WORKING'
+           END AS stage
       FROM vehicle_dwell_visits v
       JOIN bookings b ON b.id = v.booking_id
       LEFT JOIN booking_containers bc ON bc.booking_id = b.id
@@ -44,13 +58,16 @@ async function getTrucksInYard() {
      WHERE v.exited_at IS NULL
      ORDER BY v.vehicle_plate, c.id, v.entered_at DESC`, { type: QueryTypes.SELECT });
 
-  return rows.map((r) => ({
-    ...r,
-    block: r.block ? String(r.block).toUpperCase() : null,
-    bay: r.bay == null ? null : Number(r.bay),
-    row: r.row == null ? null : Number(r.row),
-    tier: r.tier == null ? null : Number(r.tier),
-  }));
+  return rows.map((r) => {
+    const atSlot = r.stage !== 'DONE' && r.block;
+    return {
+      ...r,
+      block: atSlot ? String(r.block).toUpperCase() : null,
+      bay: atSlot && r.bay != null ? Number(r.bay) : null,
+      row: atSlot && r.row != null ? Number(r.row) : null,
+      tier: atSlot && r.tier != null ? Number(r.tier) : null,
+    };
+  });
 }
 
 module.exports = { getTrucksInYard };
