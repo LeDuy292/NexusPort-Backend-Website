@@ -61,6 +61,8 @@ async function syncSingleManifestBooking(gb, context) {
         FOR UPDATE OF b`, {registrationId:gb.eportOrderId,exportBookingId:gb.exportBookingId,
         containerNo:String(gb.containerId||gb.containerNumber||'').trim().toUpperCase()});
     }
+    // Lịch đã thực hiện hoặc đã đóng là lịch sử: không đồng bộ đè (tránh mở lại lượt lấy/hạ hàng đã xong hoặc đã hủy).
+    const closedExisting = existing && ['checked_in','completed','canceled','rejected','expired'].includes(String(existing.status || '').toLowerCase());
     const linkExport = async bookingId => {
       if (gb.direction !== 'EXPORT' || !gb.eportOrderId || !gb.exportBookingId) return;
       const [linked] = await tQuery(`SELECT a.export_container_id FROM export_transport_links a
@@ -76,6 +78,7 @@ async function syncSingleManifestBooking(gb, context) {
         containerNo: String(gb.containerId || gb.containerNumber || '').trim().toUpperCase(),
       });
     };
+    if (closedExisting) { await linkExport(existing.id); return; }
     if (existing && ['checked_in', 'completed'].includes(existing.status)) {
       await linkExport(existing.id);
       return;
@@ -398,6 +401,7 @@ async function syncManifestGateBookings({ bookingCode: targetBookingCode } = {})
   try {
     const [manifests, carriers, drivers, trucks, containerTypeRows, eportRegRows] = await Promise.all([
       query(`SELECT id, payload->>'manifestNumber' AS "manifestNumber", payload->'generatedBookings' AS bookings,
+               upper(COALESCE(payload->>'direction','IMPORT')) AS "direction",
                (upper(COALESCE(payload->>'vesselStatus','')) IN ('DEPARTED','COMPLETED')
                 OR EXISTS (SELECT 1 FROM terminal_vessel_calls t WHERE t.departed_at IS NOT NULL AND (
                   t.call_key='manifest:' || shipping_manifests.id::text
@@ -447,6 +451,17 @@ async function syncManifestGateBookings({ bookingCode: targetBookingCode } = {})
           let gb = { ...rawGb, sourceManifestId: rawGb.sourceManifestId || manifest.id,
             sourceManifestNumber: rawGb.sourceManifestNumber || manifest.manifestNumber,
             syncDisabled: Boolean(rawGb.syncDisabled || manifest.voyageCompleted) };
+          // Tàu nhập đã rời: khách vẫn lấy hàng sau khi tàu rời, nên chỉ mở lại khi container đang có lượt bãi mở
+          // của đúng bản khai này và lượt đó chưa có lịch lấy hàng (không tạo lại lịch lấy hàng đã xong trong lịch sử).
+          if (gb.syncDisabled && !rawGb.syncDisabled && !['EXPORT', 'XUẤT KHẨU'].includes(manifest.direction)) {
+            const pickupNo = String(gb.containerId || gb.containerNumber || '').trim().toUpperCase();
+            const [openStay] = pickupNo ? await query(`SELECT 1 FROM container_visits v JOIN containers c ON c.id=v.container_id
+                WHERE upper(trim(c.container_no))=:no AND v.visit_status='active' AND v.source_reference IN (:manifestId,:manifestNumber)
+                  AND NOT EXISTS(SELECT 1 FROM booking_containers bc JOIN bookings b ON b.id=bc.booking_id
+                    WHERE bc.container_visit_id=v.id AND b.booking_type::text='pickup' AND b.status::text NOT IN ('canceled','rejected','expired'))
+                LIMIT 1`, { no: pickupNo, manifestId: String(manifest.id || ''), manifestNumber: String(manifest.manifestNumber || '') }) : [];
+            if (openStay) gb = { ...gb, syncDisabled: false };
+          }
           const contNo = String(gb?.containerId || gb?.containerNumber || '').trim().toUpperCase();
           const dir = (String(gb?.direction || '').toUpperCase() === 'IMPORT' || gb?.operation === 'Pickup') ? 'IMPORT' : 'EXPORT';
           if (contNo) {
