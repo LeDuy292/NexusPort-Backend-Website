@@ -350,6 +350,8 @@ function extractEportRegistrationTrips(regRows) {
         lines[idx]?.containerNumber ||
         '';
       const containerNo = String(rawCont || '').trim().toUpperCase();
+      // Lượt lấy hàng của đơn đã ra cổng: đơn đã thực hiện, không dùng để ghép/tạo lịch cho lượt sau của cùng container.
+      if (flow === 'IMPORT' && Array.isArray(row.fulfilledContainers) && row.fulfilledContainers.includes(containerNo)) return;
       const plate = String(trip?.vehicle?.plateNumber || trip?.truckPlate || delivery.truckPlate || '').trim();
       const driver = String(trip?.driver?.fullName || trip?.driverName || delivery.driverName || '').trim();
       if (!containerNo || (!plate && !driver)) return;
@@ -427,7 +429,18 @@ async function syncManifestGateBookings({ bookingCode: targetBookingCode } = {})
       query('SELECT id, carrier_id, plate_number FROM trucks'),
       query('SELECT id, code FROM container_types'),
       query(`SELECT r.id, r.draft_id AS "draftId", r.number, r.carrier_id AS "carrierId", r.snapshot,
-                    o.status AS "orderStatus", o.approval_status AS "approvalStatus", o.payment_status AS "paymentStatus"
+                    o.status AS "orderStatus", o.approval_status AS "approvalStatus", o.payment_status AS "paymentStatus",
+                    -- Đơn lấy hàng nhập đã thực hiện: container của đơn đã ra cổng (lấy hàng) sau khi đơn được xác nhận
+                    CASE WHEN upper(COALESCE(r.snapshot->'content'->>'flow','')) = 'IMPORT' THEN (
+                      SELECT COALESCE(jsonb_agg(DISTINCT upper(c.container_no)), '[]'::jsonb)
+                      FROM gate_transactions g JOIN bookings b ON b.id = g.booking_id
+                      JOIN booking_containers bc ON bc.booking_id = b.id JOIN containers c ON c.id = bc.container_id
+                      WHERE g.gate_type = 'gate_out' AND g.status = 'completed' AND b.booking_type::text = 'pickup'
+                        AND b.carrier_id = r.carrier_id AND g.checked_at >= r.confirmed_at
+                        AND upper(c.container_no) IN (
+                          SELECT upper(COALESCE(x->>'containerNumber', '')) FROM jsonb_array_elements(COALESCE(r.snapshot->'containers', '[]'::jsonb)) x
+                          UNION SELECT upper(COALESCE(l->'declaration'->>'containerNumber', '')) FROM jsonb_array_elements(COALESCE(r.snapshot->'content'->'lines', '[]'::jsonb)) l)
+                    ) END AS "fulfilledContainers"
              FROM eport_service_registrations r
              JOIN eport_service_order_states o ON o.draft_id = r.draft_id
              ORDER BY o.updated_at DESC`).catch(() => []),
