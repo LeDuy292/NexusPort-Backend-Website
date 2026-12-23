@@ -94,7 +94,7 @@ sqlSuite('import truck entry, handover, preparation and physical exit in Postgre
   try {
   const permit=await authorizeEntry(id(3),{vehiclePlate:'43C-123.45',bookingCode:'BK-IMPORT-LIFECYCLE',gateCode:'GATE-01'});
   expect(permit.orderId).toBe(id(7));
-  const entry=await recordEntryPassage({bookingId:id(1),driverUserId:id(3),source:'driver'});
+  const entry=await recordEntryPassage({bookingId:id(1),source:'auto'});
   expect((await getDriverHandoverStatus('CMAU4012030','BK-IMPORT-LIFECYCLE')).ready).toBe(false);
   await sequelize.query(`INSERT INTO driver_route_progress VALUES('${entry.gateTransactionId}','${id(8)}',now())`);
   expect((await getDriverHandoverStatus('CMAU4012030','BK-IMPORT-LIFECYCLE')).ready).toBe(true);

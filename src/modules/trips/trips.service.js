@@ -236,86 +236,37 @@ async function confirmContainerPickup(tripId, driverId, note) {
 }
 
 /**
- * Tài xế xác nhận Gate In (Container Picked Up → Gate In → In Transit).
- * Gate In và chuyển sang In Transit trong 1 bước.
+ * Legacy driver Gate In is disabled; canonical Gate records entry.
  */
 async function confirmGateIn(tripId, driverId, note) {
-  const result = await sequelize.transaction(async (t) => {
-    const trip = await findAndValidateTrip(tripId, driverId, 'Container Picked Up', t);
-    const fromStatus = trip.status;
-    const now = new Date();
-
-    trip.status = 'In Transit';
-    trip.gate_in_at = now;
-    trip.in_transit_at = now;
-    await trip.save({ transaction: t });
-
-    await recordHistory(tripId, fromStatus, 'Gate In', driverId, note, t);
-    await recordHistory(tripId, 'Gate In', 'In Transit', driverId, 'Tự động chuyển sang In Transit sau Gate In', t);
-
-    return { ...formatTrip(trip), nextStep: NEXT_STATUS_MAP['In Transit'] };
-  });
-
-  emitTripStatusUpdated(result, 'In Transit');
-  return result;
+  const error = new Error('Tài xế không có quyền tự chuyển trạng thái chuyến. Chờ hệ thống cổng ghi nhận check-in.');
+  error.statusCode = 403;
+  throw error;
 }
 
 /**
- * Tài xế xác nhận đã đến Yard (In Transit → Arrived at Yard).
+ * Legacy unscoped yard arrival is disabled; use the assigned route endpoint.
  */
 async function confirmArrivedAtYard(tripId, driverId, note) {
-  return advanceStatus(tripId, driverId, 'In Transit', 'Arrived at Yard', 'arrived_at_yard_at', note);
+  const error = new Error('Tài xế không có quyền tự chuyển trạng thái chuyến. Báo đến điểm giao nhận qua hành trình được phân công theo booking và container.');
+  error.statusCode = 403;
+  throw error;
 }
 
 /**
- * Tài xế xác nhận giao container (Arrived at Yard → Container Delivered).
+ * Legacy driver delivery completion is disabled; Yard staff records completion.
  */
 async function confirmContainerDelivery(tripId, driverId, deliveryData = {}) {
-  const note = typeof deliveryData === 'string' ? deliveryData : deliveryData.note;
-  const result = await sequelize.transaction(async (t) => {
-    const trip = await findAndValidateTrip(tripId, driverId, 'Arrived at Yard', t);
-    const fromStatus = trip.status;
-
-    trip.status = 'Container Delivered';
-    trip.container_delivered_at = new Date();
-    if (typeof deliveryData === 'object' && deliveryData !== null) {
-      if (deliveryData.sealNo) trip.seal_no = deliveryData.sealNo;
-      if (deliveryData.containerCondition) trip.container_condition = deliveryData.containerCondition;
-      if (deliveryData.recipientName) trip.recipient_name = deliveryData.recipientName;
-    }
-    await trip.save({ transaction: t });
-
-    const auditNote = [
-      note,
-      deliveryData.sealNo ? `Mã chì: ${deliveryData.sealNo}` : null,
-      deliveryData.containerCondition ? `Tình trạng: ${deliveryData.containerCondition}` : null,
-      deliveryData.recipientName ? `Người nhận: ${deliveryData.recipientName}` : null,
-    ].filter(Boolean).join(' | ');
-
-    await recordHistory(tripId, fromStatus, 'Container Delivered', driverId, auditNote || note, t);
-
-    return { ...formatTrip(trip), nextStep: NEXT_STATUS_MAP['Container Delivered'] || null };
-  });
-
-  emitTripStatusUpdated(result, 'Container Delivered');
-  return result;
+  const error = new Error('Tài xế không có quyền tự chuyển trạng thái chuyến. Chờ nhân viên bãi hoàn tất giao nhận.');
+  error.statusCode = 403;
+  throw error;
 }
 
 /** Gate Out is the end of the port journey. */
 async function confirmGateOut(tripId, driverId, note) {
-  const result = await sequelize.transaction(async (t) => {
-    const trip = await findAndValidateTrip(tripId, driverId, 'Container Delivered', t);
-    const fromStatus = trip.status;
-    const now = new Date();
-    trip.status = 'Completed';
-    trip.gate_out_at = now;
-    trip.completed_at = now;
-    await trip.save({ transaction: t });
-    await recordHistory(tripId, fromStatus, 'Completed', driverId, note || 'Chuyến hoàn thành khi xe qua cổng ra', t);
-    return { ...formatTrip(trip), nextStep: null };
-  });
-  emitTripStatusUpdated(result, 'Completed');
-  return result;
+  const error = new Error('Tài xế không có quyền tự chuyển trạng thái chuyến. Chờ hệ thống cổng ghi nhận check-out.');
+  error.statusCode = 403;
+  throw error;
 }
 
 /**

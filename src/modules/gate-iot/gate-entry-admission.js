@@ -153,10 +153,11 @@ async function authorizeEntry(userId, { vehiclePlate, bookingCode, gateCode } = 
 /**
  * Ghi nhận xe đã qua cổng vào (Gate In) cho xe đang có lệnh vào cổng còn hiệu lực.
  *  - Cổng mở tự động: không chỉ định xe → lấy xe điều độ gọi SỚM NHẤT (xếp hàng đến trước vào trước).
- *  - Tài xế tự xác nhận: chỉ định bookingId + tài khoản tài xế, chỉ ghi cho đúng lịch hẹn của họ.
+ *  - Chỉ hệ thống cổng được ghi nhận qua cổng; tài xế không được tự tạo Gate In.
  * Ghi gate_transactions (trigger sẽ cập nhật chuyến vận chuyển), tiêu thụ lệnh vào cổng, chuyển lịch hẹn sang đã vào cổng.
  */
 async function recordEntryPassage({ bookingId = null, driverUserId = null, source = 'auto' } = {}) {
+  if (driverUserId || source === 'driver') throw fail('Tài xế không có quyền xác nhận qua cổng. Chờ hệ thống cổng ghi nhận check-in.', 403);
   return sequelize.transaction({ logging: false }, async transaction => {
     await admission.lock(transaction);
     const [gate] = await read("SELECT id FROM gates WHERE code='GATE-01' AND is_active", {}, transaction);
@@ -164,7 +165,7 @@ async function recordEntryPassage({ bookingId = null, driverUserId = null, sourc
     const [entry] = await read(`SELECT e.id AS order_id, e.status AS order_status, e.vehicle_plate, b.id AS booking_id, b.booking_code,
         b.driver_id, b.truck_id, d.user_id AS driver_user_id
       FROM gate_entry_orders e JOIN bookings b ON b.id=e.booking_id JOIN drivers d ON d.id=b.driver_id
-      WHERE e.status IN ('active','pending_ack') AND now()>=e.valid_from AND now()<e.valid_until
+      WHERE e.status='active' AND now()>=e.valid_from AND now()<e.valid_until
         AND b.status::text IN ('approved','ready')
         AND NOT EXISTS(SELECT 1 FROM gate_transactions g WHERE g.booking_id=b.id AND g.gate_type='gate_in' AND g.status='completed' AND NOT EXISTS(SELECT 1 FROM audit_logs closure WHERE closure.target_id=g.booking_id AND closure.action='MANUAL_COMPLETE_FLOW'))
         AND (CAST(:bookingId AS uuid) IS NULL OR b.id=CAST(:bookingId AS uuid))
@@ -191,7 +192,7 @@ async function recordEntryPassage({ bookingId = null, driverUserId = null, sourc
     await read(`INSERT INTO driver_booking_notifications(user_id,booking_id,event_key,title,message)
       VALUES(:userId,:bookingId,:key,'Xe đã qua cổng vào',:message) ON CONFLICT DO NOTHING RETURNING id`, {
       userId: entry.driver_user_id, bookingId: entry.booking_id, key: 'gate_in:' + tx.id,
-      message: 'Lịch hẹn ' + entry.booking_code + ': ' + (source === 'driver' ? 'bạn đã xác nhận qua cổng vào.' : 'cổng đã ghi nhận xe qua cổng vào.') + ' Làm theo hướng dẫn trong cảng.',
+      message: 'Lịch hẹn ' + entry.booking_code + ': ' + 'cổng đã ghi nhận xe qua cổng vào.' + ' Làm theo hướng dẫn trong cảng.',
     }, transaction);
     return { bookingId: entry.booking_id, bookingCode: entry.booking_code, vehiclePlate: entry.vehicle_plate, gateTransactionId: tx.id, source };
   });

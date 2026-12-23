@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authorization;
 using NexusPort.Modules.Yard.Application.DTOs;
 using NexusPort.Modules.Yard.Application.Interfaces;
 using System.Security.Claims;
@@ -118,11 +119,18 @@ public class YardTaskController : ControllerBase
 
     /// <summary>NXP-119: Tạo lệnh chuyển container giữa các Block</summary>
     [HttpPost("relocate")]
+    [Authorize(Roles = "Yard Operator,Yard Staff,Dispatcher,Administrator,Admin")]
     public async Task<ActionResult<YardTaskDto>> CreateRelocationTask(
         [FromBody] CreateRelocationTaskDto dto,
         CancellationToken cancellationToken)
     {
-        var createdBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue("username") ?? "Operator / Yard Staff";
+        var createdBy = User.FindFirstValue(ClaimTypes.Name) ?? User.FindFirstValue("username") ?? User.FindFirstValue("name");
+        var actorId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub") ?? User.FindFirstValue("id");
+        if (string.IsNullOrWhiteSpace(createdBy) || !Guid.TryParse(actorId, out var userId))
+            return Unauthorized(new { message = "Không xác định được tài khoản tạo lệnh. Vui lòng đăng nhập lại." });
+        // Operator identity belongs to the authenticated creator, never the form.
+        dto.OperatorId = userId;
+        dto.OperatorName = createdBy;
         var result = await _taskService.CreateRelocationTaskAsync(dto, createdBy, cancellationToken);
         return Ok(new
         {
