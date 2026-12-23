@@ -164,3 +164,16 @@ const local = process.env.DATABASE_URL === 'postgresql://postgres@127.0.0.1:5544
     expect((await fetch(`${base}/container-lookup?containerNumber=MSKU8829104`,{headers})).status).toBe(422);
   });
 });
+
+describe('Import manifest duplicate container guard', () => {
+  it('rejects a container still awaiting discharge in another active import manifest of a different B/L', async () => {
+    const repo = new ManifestRepository();
+    const runner = { query: (async (sql: string) => ({
+      rows: sql.includes("payload->'bills'") ? [{ containerNumber: 'EGHU7701031', referenceCode: 'MNF-TUN / TUN2601N' }] : [],
+    })) as unknown as typeof query };
+    const conflicts = await repo.findDirectionConflicts(['EGHU7701031'], 'IMPORT', runner, ['BL-DUY120104']);
+    expect(conflicts.get('EGHU7701031')).toMatchObject({ status: 'IMPORT_MANIFESTED', referenceCode: 'MNF-TUN / TUN2601N' });
+    const exportSide = await repo.findDirectionConflicts(['EGHU7701031'], 'EXPORT', { query: (async () => ({ rows: [] })) as unknown as typeof query });
+    expect(exportSide.size).toBe(0);
+  });
+});
