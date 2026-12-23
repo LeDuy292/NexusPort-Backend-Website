@@ -12,8 +12,14 @@ test.each([['PENDING','RECEIVED','Pending'],['PENDING','PENDING_APPROVAL','Pendi
 test.each(['pending','under review','WaitingTransport'])('payment and fleet assignment never approve %s source bookings', status => {
   expect(synchronizedBookingStatus({ status, portBillPaid: true, transportSubmitted: true })).toBe('pending');
 });
-test('synchronization preserves pending appointment approval even if the service order is paid and approved', () => {
-  expect(synchronizedBookingStatus({ status:'Ready', approvalStatus:'APPROVED', portBillPaid:true }, {status:'pending'})).toBe('pending');
+test('a dispatcher-approved service order approves its pending appointment', () => {
+  expect(synchronizedBookingStatus({ status:'Ready', approvalStatus:'APPROVED', portBillPaid:true }, {status:'pending'})).toBe('ready');
+  expect(synchronizedBookingStatus({ status:'Approved', approvalStatus:'APPROVED' }, {status:'pending'})).toBe('approved');
+});
+test('a pending appointment stays pending until the dispatcher approves the order, even when paid', () => {
+  expect(synchronizedBookingStatus({ status:'Ready', approvalStatus:'PENDING', portBillPaid:true }, {status:'pending'})).toBe('pending');
+  expect(synchronizedBookingStatus({ status:'Ready', approvalStatus:'NOT_REQUIRED', portBillPaid:true }, {status:'pending'})).toBe('pending');
+  expect(synchronizedBookingStatus({ status:'Ready', portBillPaid:true, transportSubmitted:true }, {status:'pending'})).toBe('pending');
 });
 test('pending service approval cannot grant readiness', () => {
   expect(synchronizedBookingStatus({status:'Ready',approvalStatus:'PENDING',portBillPaid:true})).toBe('pending');
