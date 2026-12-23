@@ -33,12 +33,10 @@ router.post('/notifications/:id/read', driver, uuidParam('id'), handle(async (re
   await service.markRead(req.user.id, req.params.id);
   res.json({ success: true });
 }));
-// Tài xế tự xác nhận đã qua cổng vào (khi cổng chưa tự ghi nhận); chỉ áp dụng cho lịch hẹn của chính họ
-router.post('/:id/passed-gate', driver, uuidParam('id'), handle(async (req, res) => {
-  const { recordEntryPassage } = require('../gate-iot/gate-entry-admission');
-  const data = await recordEntryPassage({ bookingId: req.params.id, driverUserId: req.user.id, source: 'driver' });
-  res.json({ success: true, data });
-}));
+// Keep old clients from manufacturing gate evidence. Only the gate records passage.
+router.post('/:id/passed-gate', driver, uuidParam('id'), (_req, res) => {
+  res.status(403).json({ success: false, message: 'Tài xế không có quyền xác nhận qua cổng. Chờ hệ thống cổng ghi nhận check-in.' });
+});
 router.get('/:id', driver, uuidParam('id'), handle(async (req, res) => {
   res.json({ success: true, data: { booking: await service.getBooking(req.user.id, req.params.id) } });
 }));

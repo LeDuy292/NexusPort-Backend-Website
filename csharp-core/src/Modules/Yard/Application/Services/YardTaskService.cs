@@ -640,11 +640,6 @@ public class YardTaskService : IYardTaskService
 
         var physicalSnapshot = await YardContainerSnapshot.ReadAsync(_context,cleanContainerNo,cancellationToken);
 
-        var (destinationBlock, destinationBay, destinationRow, destinationTier) = ParseSlotLocation(dto.ToLocation);
-        if (!await _context.Set<YardSlot>().AnyAsync(slot => slot.Block.Code == destinationBlock
-            && slot.Bay == destinationBay && slot.Row == destinationRow && slot.Tier == destinationTier, cancellationToken))
-            throw new ValidationException("ToLocation", "Ô đích không tồn tại trong sơ đồ bãi hiện tại.");
-
         // 3. Validate Target Slot
         var validationResult = await ValidateTargetSlotAsync(new ValidateSlotRequestDto
         {
@@ -664,10 +659,7 @@ public class YardTaskService : IYardTaskService
         var randomSuffix = new Random().Next(1000, 9999);
         var taskCode = $"REL-{DateTime.UtcNow:yyyyMMdd}-{randomSuffix}";
 
-        string targetBlock = !string.IsNullOrWhiteSpace(dto.TargetBlockCode) 
-            ? dto.TargetBlockCode 
-            : validationResult.BlockCode;
-        if (string.IsNullOrWhiteSpace(targetBlock)) targetBlock = "B02";
+        var targetBlock = validationResult.BlockCode;
 
         var task = new YardTask(
             taskCode: taskCode,
@@ -687,8 +679,11 @@ public class YardTaskService : IYardTaskService
         );
 
         task.ContainerId = container?.Id;
-        task.AssignedBy = string.IsNullOrWhiteSpace(createdBy) ? "Operator - Điều Phối Bãi" : createdBy;
+        task.CreatedBy = createdBy;
+        task.AssignedBy = createdBy;
         task.AssignedAt = DateTime.UtcNow;
+        task.OperatorId = dto.OperatorId;
+        task.OperatorName = createdBy;
 
         // Gán thiết bị nếu có
         if (dto.EquipmentId.HasValue)
@@ -701,11 +696,6 @@ public class YardTaskService : IYardTaskService
                 task.EquipmentCode = eq.EquipmentCode;
                 task.EquipmentType = eq.EquipmentType;
             }
-        }
-        if (dto.OperatorId.HasValue)
-        {
-            task.OperatorId = dto.OperatorId.Value;
-            task.OperatorName = dto.OperatorName ?? "Cần Thủ Ca Trực";
         }
 
         await _context.Set<YardTask>().AddAsync(task, cancellationToken);
@@ -764,7 +754,14 @@ public class YardTaskService : IYardTaskService
             return response;
         }
 
-        var (blockCode, bay, row, tier) = ParseSlotLocation(dto.TargetLocation);
+        var position = YardPosition.Parse(dto.TargetLocation);
+        if (position == null)
+        {
+            response.IsValid = false;
+            response.Message = "Định dạng tọa độ bãi không hợp lệ (Mẫu: Block.Bay.Row.Tier).";
+            return response;
+        }
+        var (blockCode, bay, row, tier) = position.Value;
         response.BlockCode = blockCode;
         response.Bay = bay;
         response.Row = row;
@@ -778,10 +775,12 @@ public class YardTaskService : IYardTaskService
         }
 
         // Tìm Block
-        var block = await FindBlockByCodeAsync(blockCode, cancellationToken);
+        var block = await _context.Set<YardBlock>().FirstOrDefaultAsync(b => b.Code.ToUpper() == blockCode, cancellationToken);
         if (block == null)
         {
-            block = await _context.Set<YardBlock>().FirstOrDefaultAsync(b => b.Code.StartsWith(blockCode) || blockCode.StartsWith(b.Code), cancellationToken);
+            response.IsValid = false;
+            response.Message = $"Block {blockCode} không tồn tại trong sơ đồ bãi hiện tại.";
+            return response;
         }
 
         if (block != null)
@@ -815,6 +814,13 @@ public class YardTaskService : IYardTaskService
             // Tìm Slot trong DB
             var slot = await _context.Set<YardSlot>()
                 .FirstOrDefaultAsync(s => s.YardBlockId == block.Id && s.Bay == bay && s.Row == row && s.Tier == tier, cancellationToken);
+
+            if (slot == null)
+            {
+                response.IsValid = false;
+                response.Message = $"Ô [{dto.TargetLocation}] chưa được cấu hình trong bãi. Hãy chọn ô đích đang có trên sơ đồ thực tế.";
+                return response;
+            }
 
             if (slot != null)
             {
@@ -896,16 +902,6 @@ public class YardTaskService : IYardTaskService
                     response.Message = "❌ Vi phạm kỹ thuật chất xếp bãi: Không được xếp container 20ft lên trên container 40ft, vì gù chịu lực giữa của cont 20ft sẽ ấn vào giữa nóc cont 40ft gây bẹp thủng nóc!";
                     return response;
                 }
-            }
-        }
-        else
-        {
-            // Block chưa khai báo trong DB nhưng cho phép nếu tọa độ hợp lệ
-            if (tier > 5)
-            {
-                response.IsValid = false;
-                response.Message = $"Tầng cẩu (Tier {tier}) vượt quá chiều cao an toàn tối đa cho phép (Tối đa 5 tầng).";
-                return response;
             }
         }
 
