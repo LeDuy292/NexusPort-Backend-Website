@@ -199,6 +199,33 @@ export class ManifestRepository {
       }
     }
 
+    // Chiều nhập: container đang chờ dỡ / chờ hạ bãi ở một bản khai nhập khác còn hiệu lực (khác vận đơn) thì không khai thêm,
+    // tránh một container có hai lượt nhập cùng lúc (vd. EGHU7701031 ở TUN2601N và DUY2601N).
+    const importBusy = new Map<string, string>();
+    if (dir === 'IMPORT') {
+      const own = ownBillNumbers.map(n => String(n || '').trim().toUpperCase()).filter(Boolean);
+      try {
+        const res = await runner.query(
+          `SELECT DISTINCT ON (UPPER(x->>'containerNumber')) UPPER(x->>'containerNumber') AS "containerNumber",
+                  CONCAT_WS(' / ', sm.payload->>'manifestNumber', sm.payload->>'voyageNumber') AS "referenceCode"
+             FROM shipping_manifests sm
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(sm.payload->'bills', '[]'::jsonb)) b
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(b->'containers', '[]'::jsonb)) x
+            WHERE UPPER(COALESCE(sm.payload->>'direction', 'IMPORT')) = 'IMPORT'
+              AND COALESCE(sm.payload->>'status', '') <> 'DRAFT' AND COALESCE(sm.payload->>'isDraft', 'false') <> 'true'
+              AND UPPER(COALESCE(sm.payload->>'vesselStatus', '')) NOT IN ('DEPARTED', 'COMPLETED')
+              AND UPPER(COALESCE(x->>'dischargeStatus', 'PLANNED')) NOT IN ('IN_YARD', 'GATED_OUT', 'DELIVERED')
+              AND UPPER(x->>'containerNumber') = ANY($1::text[])
+              AND NOT (UPPER(COALESCE(b->>'blNumber', '')) = ANY($2::text[]))
+            ORDER BY UPPER(x->>'containerNumber'), sm.created_at DESC`,
+          [normalized, own],
+        );
+        for (const r of res.rows) importBusy.set(String(r.containerNumber).toUpperCase(), String(r.referenceCode || ''));
+      } catch (err) {
+        if ((err as { code?: string }).code !== '42P01') throw err;
+      }
+    }
+
     for (const no of normalized) {
       if (inYard.has(no)) {
         conflicts.set(no, {
@@ -223,6 +250,14 @@ export class ManifestRepository {
           referenceCode: exportBusy.get(no) || '',
           status: 'EXPORT_BOOKED',
           reason: `${no}: container đã thuộc vận đơn xuất khác còn hiệu lực (${exportBusy.get(no)}).`,
+        });
+      } else if (importBusy.has(no)) {
+        conflicts.set(no, {
+          containerNumber: no,
+          source: 'booking',
+          referenceCode: importBusy.get(no) || '',
+          status: 'IMPORT_MANIFESTED',
+          reason: `${no}: container đang chờ dỡ / hạ bãi theo bản khai nhập khác (${importBusy.get(no)}). Không khai một container trong hai bản khai nhập còn hiệu lực.`,
         });
       }
     }
