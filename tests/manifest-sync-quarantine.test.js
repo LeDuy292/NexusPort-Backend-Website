@@ -27,3 +27,16 @@ test('completed voyages never recreate gate bookings or retry the exact ePort tr
  try{await syncManifestGateBookings();expect(sequelize.transaction).not.toHaveBeenCalled();expect(sequelize.query.mock.calls.every(([sql])=>!/^\s*(INSERT|UPDATE|DELETE)/i.test(sql))).toBe(true);}
  finally{process.env.NODE_ENV=original;}
 });
+
+test('departed import voyage still schedules pickup when the container has an open stay from that manifest',async()=>{
+ const original=process.env.NODE_ENV;process.env.NODE_ENV='development';
+ sequelize.query.mockClear();sequelize.transaction.mockClear();
+ sequelize.transaction.mockImplementation(async()=>undefined);
+ sequelize.query.mockImplementation(async sql=>{
+  if(sql.includes("payload->'generatedBookings'"))return [{id:'m-hek',manifestNumber:'MNF-HEK',direction:'IMPORT',voyageCompleted:true,bookings:[{id:'BK-IMP-HEK-1010',containerId:'EGHU7701010',direction:'IMPORT',operation:'Pickup',status:'Ready',driverName:'Driver',licensePlate:'43C-920.10',transportSubmitted:true}]}];
+  if(sql.includes("v.visit_status='active' AND v.source_reference IN"))return [{'?column?':1}];
+  return [];
+ });
+ try{await syncManifestGateBookings();expect(sequelize.transaction).toHaveBeenCalled();}
+ finally{process.env.NODE_ENV=original;sequelize.transaction.mockReset();}
+});
